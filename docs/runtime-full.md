@@ -133,7 +133,9 @@ build instead of being half-applied), so our own fixes, currently
 ports (section "Ported from CrossOver 26.1" below) and since 2026-11-06
 `loader-rosetta-x87.patch` (x87sidecar for 32-bit processes, docs/app.md "x87 acceleration")
 and `ntdll-gamemode-bundle.patch` (programs run from a per-program `.app` bundle, so macOS Game
-Mode can turn on, docs/app.md "Game Mode"), are part of every build.
+Mode can turn on, docs/app.md "Game Mode"), and since 2026-11-28
+`kernelbase-appdefaults-environment.patch` (per-program environment variables for the game fixes,
+docs/app.md "Game fixes"), are part of every build.
 `src/patches/crossover-25.1.0-over-wine-10.0.diff` is reference only and never applied.
 `WINECX_PREFIX` / `WINECX_BUILD` build a second copy next to the live runtime; the prefix must
 already hold the deps (clone the live runtime with `cp -Rc`; the deps' install names then

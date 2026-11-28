@@ -30,6 +30,7 @@ struct BottleView: View {
                     .disabled(model.storageWork[bottle.name] != nil)
                 PerformanceBox(bottle: bottle)
                     .disabled(model.storageWork[bottle.name] != nil)
+                GameFixesRow(bottle: bottle)
                 DebugBox(bottle: bottle).disabled(model.storageWork[bottle.name] != nil)
                 HStack(alignment: .top, spacing: 12) {
                     storesBox
@@ -649,6 +650,42 @@ struct PerformanceBox: View {
             .padding(4)
         } label: {
             Label("Performance", systemImage: "gauge.with.dots.needle.67percent")
+        }
+    }
+}
+
+/// One line under the Performance box naming the built-in game fixes for games installed in
+/// this bottle (by Steam app id) and the programs with the user's own variables (`cross bottle
+/// env`); nothing when there are none. The fixes apply by themselves (GameFixes.swift), so this
+/// only says that they do, with the variables in the hover help.
+struct GameFixesRow: View {
+    @EnvironmentObject var model: AppModel
+    let bottle: Bottle
+    @State private var installedApps: Set<Int> = []
+
+    private var entries: [ExeEnvironment] {
+        ExeEnvironment.entries(for: bottle.config).filter { e in
+            !e.own.isEmpty || (e.fix?.steamAppID.map(installedApps.contains) ?? false)
+        }
+    }
+
+    var body: some View {
+        let entries = self.entries
+        Group {
+            if !entries.isEmpty {
+                let oldRuntime = model.exeEnvironmentProblem(for: bottle) != nil
+                let details = entries.map { e in "\(e.fix?.title ?? e.exe): \(ExeEnvironment.text(e.variables))" }
+                Label("Game fixes: " + entries.map { $0.fix?.game ?? $0.exe }.joined(separator: ", ")
+                      + (oldRuntime ? " (needs a newer runtime for games Steam starts)" : ""),
+                      systemImage: "wrench.and.screwdriver")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help((oldRuntime ? HelpText.gameFixesOldRuntime : HelpText.gameFixes) + "\n\n" + details.joined(separator: "\n"))
+            }
+        }
+        .task(id: bottle.name) {
+            let b = bottle
+            installedApps = await Task.detached { Set(Steam.installedApps(in: b).map(\.appID)) }.value
         }
     }
 }

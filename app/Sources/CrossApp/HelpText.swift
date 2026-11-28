@@ -243,6 +243,18 @@ enum HelpText {
         Turn it off to type Hebrew or Russian inside Windows programs.
         """
 
+    // MARK: - BottleView: GameFixesRow
+
+    static let gameFixes = """
+        Fixes Gamify applies by itself to these games: a few settings only that game gets, so \
+        the rest of the bottle is not affected. Nothing to turn on; play the game from Steam as \
+        usual. Gamify puts them in place whenever it starts Steam or a program in this bottle.
+        """
+    static let gameFixesOldRuntime = """
+        This bottle's runtime is older than these fixes: games Steam starts do not get them yet. \
+        Download the full Gamify installer (the disk image) to get the newer runtime.
+        """
+
     // MARK: - BottleView: StorageSizeField
 
     static let storageSize = """

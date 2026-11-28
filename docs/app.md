@@ -1178,6 +1178,13 @@ one constant or function per text, grouped by view as below). *Italics* stand fo
 | Metal HUD | Shows Apple's performance overlay in the game window: frame rate, GPU time and whether MetalFX is active. Useful while tuning, off for playing. Debugging mode shows it too. |
 | Retina (High Resolution) | Renders at the display's full resolution. Sharper, but roughly four times the pixels, so lower frame rates. Off scales a half-resolution image up, which is what most games want. Change it only while nothing runs in this bottle. |
 
+### BottleView.swift: GameFixesRow (under the performance box, only with a fix for an installed game or own variables)
+
+| Control | Help text |
+|---|---|
+| Game fixes line | Fixes Gamify applies by itself to these games: a few settings only that game gets, so the rest of the bottle is not affected. Nothing to turn on; play the game from Steam as usual. Gamify puts them in place whenever it starts Steam or a program in this bottle. (Then each game and its variables.) |
+| Game fixes line (old runtime) | This bottle's runtime is older than these fixes: games Steam starts do not get them yet. Download the full Gamify installer (the disk image) to get the newer runtime. |
+
 ### BottleView.swift: StorageSizeField (New Bottle and StorageSheet)
 
 | Control | Help text |
@@ -1928,3 +1935,99 @@ background during gameplay (`wclick.exe`, which sends the keys) took about 1.2 s
 about 0.8 s, consistent with Game Mode putting background work behind the game. Where Game Mode
 should matter more: the M1 MacBook (less headroom, background apps competing) and Bluetooth
 controllers (doubled polling rate; not tested, the DualShock 4 was not connected).
+
+## Game fixes: per-program environment (2026-11-28)
+Why: some games need environment variables that must not be bottle-wide. God of War Ragnarök
+(Steam 2322010, `GoWR.exe`) needs `ROSETTA_ADVERTISE_AVX=1` in its Unix environment (else "AVX2 /
+F16C / FMA not supported") and `SteamDeck=1` in its Windows environment (else Sony's PsPcSdk.dll
+finds ntdll's `wine_get_version` and `scePsPcInitialize` fails 0x8a800111; with it the game skips
+the SDK and links the PSN account in the browser), NOTES.md 2026-11-28. Bottle-wide `SteamDeck=1`
+would put every game on its Steam Deck path, and Steam, not Gamify, starts the game.
+
+### How
+- **Runtime** (`src/patches/kernelbase-appdefaults-environment.patch`, kernelbase
+  `create_process_params`, which every CreateProcess*/WinExec/ShellExecute launch goes through):
+  the values of `HKCU\Software\Wine\AppDefaults\<app.exe>\Environment` are merged into the new
+  process's environment block: after an ANSI block (`CreateProcessA` without
+  `CREATE_UNICODE_ENVIRONMENT`) was converted to Unicode, and on a copy of the parent's own
+  environment when `lpEnvironment` is NULL. REG_SZ sets the variable, REG_EXPAND_SZ is expanded
+  first against the new block (an undefined `%X%` stays literal, as on Windows), an empty value
+  removes the variable. `<app.exe>` is the file name of the image (case does not matter, like every
+  AppDefaults key). Unix-side variables are spelled `__CX_UNIX_<name>`: CW Hack 24717 in ntdll's
+  `spawn_process` copies them into the child's Unix environment as `<name>` before the exec, where
+  Rosetta reads `ROSETTA_ADVERTISE_AVX`; there is no second promotion path. (24717 checks the
+  second character after the prefix, so a one-character `<name>` is not promoted.) An empty
+  `__CX_UNIX_X` removes only the Windows variable: the Unix `X` the child inherits stays. Each
+  variable set is logged as `fixme:process:get_app_environment Gamify: L"GoWR.exe" gets
+  L"SteamDeck"=L"1"` (visible with Debugging mode, which has `fixme+all`). An older runtime ignores
+  the key.
+- **CrossCore** (`cli/Sources/CrossCore/GameFixes.swift`): `GameFixes.all`, the built-in table keyed
+  by exe name (with the Steam app id for display), first entry `GoWR.exe` -> `SteamDeck=1`,
+  `__CX_UNIX_ROSETTA_ADVERTISE_AVX=1`. The user's own variables are `BottleConfig.exeEnvironment`
+  (cross.json `"exeEnvironment": {"Game.exe": {"KEY": "value"}}`, "" = remove KEY from the
+  program, also a built-in fix's). `ExeEnvironment.entries` merges both (the user's wins, names
+  compared without case). `Runtime.applyPerformance` (before every launch: `runExe`, `steam`, so
+  starting Steam from the app is enough) keeps the registry equal to that list
+  (`exeEnvironmentRegistry`): a key whose values differ in user.reg is deleted and written again
+  (so dropped values go too), keys of programs without variables are deleted. **Gamify owns every
+  `AppDefaults\<exe>\Environment` key of its bottles**: edit them with `cross bottle env`, not
+  regedit. user.reg lags a running wineserver by up to ~30 s, so right after a change a launch may
+  write a key again (harmless).
+- **First process of a launch** (`cross run`, a Programs row, an installer): Wine starts it without
+  CreateProcess, so `Runtime.environment(for:base:exe:)` puts its variables into the Unix
+  environment (`__CX_UNIX_X=v` as `X=v`, `KEY=` removes KEY), from which Wine builds the Windows
+  one; this half also works on older runtimes. As for the performance variables, a variable the
+  caller of `cross` sets wins. `steam(in:)` passes no exe, so Steam itself never gets a game's
+  variables.
+
+### CLI
+```
+cross fixes                                    the built-in table (exe, game, variables, reason)
+cross bottle env <name>                        the per-program variables of the bottle (fixes + yours)
+cross bottle env <name> <exe> KEY=VALUE ...    set your own (over a fix's), written to the registry now
+cross bottle env <name> <exe> KEY=             forget yours (a fix's KEY applies again)
+cross bottle env <name> <exe> --unset KEY      remove KEY from the program's environment, a fix's too
+cross env <name> [<exe>]                       with <exe>: the environment of that program as a first process
+cross bottle show <name>                       per-program environment (...):
+                                                 GoWR.exe  __CX_UNIX_ROSETTA_ADVERTISE_AVX=1 SteamDeck=1  (game fix: God of War Ragnarök (Steam 2322010))
+                                                 note: the winecx-full runtime does not read them for programs other programs start, ...
+```
+`cross debug export` adds `gamify/exe-environment.txt` (wanted vs. what user.reg holds, and whether
+the runtime's kernelbase reads the key); `bottle-show.txt` has the lines above.
+
+### App
+No setting: the fixes apply by themselves. Under the Performance box (unchanged) a one-line
+`GameFixesRow` names the fixes of games installed in the bottle (by Steam app id, from the
+appmanifest files) and the programs with the user's own variables, with the variables in the hover
+help (`HelpText.gameFixes`, or `gameFixesOldRuntime` when the runtime lacks the patch). Nothing is
+shown in a bottle without such a game.
+
+### Verified (2026-11-28, Mac Studio M4 Max, macOS 27.2, `runtimes/winecx-full-exeenv` through a test CROSS_ROOT whose runtimes/winecx-full points at it, scratch bottle `envtest` in the session scratchpad)
+`src/envprobe` (64- and 32-bit) reports `SteamDeck`, a few test variables and cpuid's
+AVX/F16C/FMA/AVX2 bits; copies named `GoWR.exe` (the built-in fix), `other.exe` (`cross bottle env`:
+`KEEP_ME=yes`, `--unset REMOVE_ME`) and parents `parent64.exe` / `parent32.exe`. The bottle has
+`avx off`.
+
+| Launch | Child gets |
+|---|---|
+| `cross cmd envtest /c start /wait GoWR.exe` (64-bit cmd, NULL block) | `SteamDeck=1`, AVX=F16C=FMA=AVX2=1 |
+| same, `other.exe` | no SteamDeck, AVX 0, `KEEP_ME=yes` |
+| `parent64 unicode other.exe` (explicit Unicode block with `REMOVE_ME=1`, `SteamDeck=0`) | `REMOVE_ME` removed, `KEEP_ME=yes`, `SteamDeck=0` kept, `PROBE_BLOCK=unicode` |
+| `parent64 ansi GoWR.exe` (explicit ANSI block) | `SteamDeck=1` over the block's 0, AVX 1, `REMOVE_ME=1` kept |
+| `parent32 inherit/ansi/unicode GoWR.exe` (i386 kernelbase, as 32-bit Steam) | `SteamDeck=1`, AVX 1 in all three |
+| `parent64 inherit gowr32.exe` (own `SteamDeck=1`, 32-bit child) | `SteamDeck=1` |
+| REG_EXPAND_SZ `EXPANDED=%PROBE_BLOCK%-x` on other.exe | `unicode-x` / `ansi-x` (expanded against the child's block); `%PROBE_BLOCK%-x` with an inherited block without it |
+| `cross run envtest GoWR.exe` (first process) | `SteamDeck=1`, AVX 1; with `SteamDeck=caller` in the caller's environment: `caller` |
+| `cross run parent64.exe` (no entry) -> child GoWR.exe | parent nothing, child `SteamDeck=1`, AVX 1 |
+| the parents themselves (no key) | nothing, AVX 0 |
+| stock 0.15 runtime, same bottle and keys, all CreateProcess paths | nothing, AVX 0 (key ignored); `cross run GoWR.exe` still `SteamDeck=1`, AVX 1; `bottle show` prints the note |
+
+Registry upkeep: GoWR.exe's key deleted and a foreign `stale.exe\Environment` added with regedit,
+then a `cross run`: GoWR.exe's key back, `stale.exe\Environment` deleted. Forgetting a program's
+last own variable deletes its key (the child then gets nothing); `--unset SteamDeck` on GoWR.exe
+removes it from GoWR.exe (AVX stays) and `SteamDeck=` restores the fix. `cross env envtest
+GoWR.exe` has `SteamDeck=1` and `ROSETTA_ADVERTISE_AVX=1`, `cross env envtest` neither; `--unset
+MTL_HUD_ENABLED` on other.exe drops the bottle's `MTL_HUD_ENABLED=0` from `cross env envtest
+other.exe` only. A new bottle on the patched runtime boots (wineboot) normally.
+**Not tested:** God of War Ragnarök itself and anything in the user's Steam bottle (the main session
+does that); the app's row on screen (built, not looked at); the M1.

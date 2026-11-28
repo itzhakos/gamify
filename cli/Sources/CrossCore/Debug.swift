@@ -116,6 +116,8 @@ public enum Debug {
         } else {
             gamify.missing("env.txt and steam-check.txt: the bottle's runtime '\(bottle.config.runtime)' is not available")
         }
+        gamify.write("exe-environment.txt", bottle.exeEnvironmentReport(runtime: runtime),
+                     why: "per-program environment variables (game fixes, `cross bottle env`) and what the registry holds")
         gamify.write("programs.txt", Programs.list(in: bottle).map { p in
             p.name.padding(toLength: 28, withPad: " ", startingAt: 0) + p.source.rawValue.padding(toLength: 10, withPad: " ", startingAt: 0)
                 + p.exe + (p.arguments.isEmpty ? "" : " " + p.arguments)
@@ -813,6 +815,8 @@ extension Bottle {
                      "  debugging   \(config.debug ? "on (WINEDEBUG=\(Debug.wineDebug), " + Debug.environment.keys.sorted().map { "\($0)=\(Debug.environment[$0]!)" }.joined(separator: " ") + ")" : "off")",
                      "performance (applies to programs started afterwards):"]
         lines += Bottle.performanceLines(config, runtime: Runtime(project: project, name: config.runtime))
+        lines.append("per-program environment (built-in game fixes and `cross bottle env`; programs started afterwards):")
+        lines += Bottle.exeEnvironmentLines(config, runtime: Runtime(project: project, name: config.runtime))
         return lines
     }
 

@@ -45,6 +45,13 @@ extension AppModel {
         return Runtime(project: project, name: bottle.config.runtime).x87SidecarProblem
     }
 
+    /// Why programs Steam starts in this bottle do not get their per-program variables (the
+    /// runtime's kernelbase lacks the patch), nil when they do (GameFixes.swift).
+    func exeEnvironmentProblem(for bottle: Bottle) -> String? {
+        guard let project else { return "no project" }
+        return Runtime(project: project, name: bottle.config.runtime).exeEnvironmentProblem
+    }
+
     /// The shader cache folder of a program's exe, nil when D3DMetal has not made one.
     func shaderCache(for program: Program) -> ShaderCache.Entry? {
         shaderCaches[ShaderCache.exeName(program.exe).lowercased()]

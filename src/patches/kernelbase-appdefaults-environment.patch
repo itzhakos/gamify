@@ -1,0 +1,126 @@
+kernelbase-appdefaults-environment.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/kernelbase), LGPL-2.1-or-later.
+Per-program environment variables: create_process_params (every CreateProcess* / WinExec /
+ShellExecute launch goes through it) merges HKCU\Software\Wine\AppDefaults\<app.exe>\Environment
+into the new process's environment block, after an ANSI block was converted to Unicode and with
+the caller's own environment when lpEnvironment is NULL. REG_SZ sets a variable, REG_EXPAND_SZ is
+expanded against the new block first, an empty value removes the variable. Unix-side variables
+are spelled __CX_UNIX_<name> and reach the child's Unix environment through CW Hack 24717 (ntdll
+spawn_process); there is no second promotion path. A Gamify FIXME line names each variable set.
+Gamify writes these keys for its built-in game fixes and `cross bottle env` (cli/Sources/CrossCore/
+GameFixes.swift); first use: God of War Ragnarok, GoWR.exe -> SteamDeck=1 +
+__CX_UNIX_ROSETTA_ADVERTISE_AVX=1 (NOTES.md 2026-11-28). The first process of a launch (`wine
+game.exe`) is not created through CreateProcess; Gamify sets its variables in the Unix
+environment instead (Runtime.environment). Details: docs/app.md "Game fixes".
+
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -26,6 +26,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winnls.h"
++#include "winreg.h"
+ #include "wincontypes.h"
+ #include "winternl.h"
+ 
+@@ -132,6 +133,78 @@
+  done:
+     RtlFreeHeap( GetProcessHeap(), 0, name );
+     return ret;
++}
++
++
++/***********************************************************************
++ *           get_app_environment
++ *
++ * Gamify (src/patches/kernelbase-appdefaults-environment.patch): per-program environment.
++ * The values of HKCU\Software\Wine\AppDefaults\<app.exe>\Environment are merged into the
++ * environment a new <app.exe> process starts with (env, or ours when env is NULL): a REG_SZ
++ * value sets the variable of that name, a REG_EXPAND_SZ value is expanded first (against
++ * that environment), an empty value removes the variable. Unix-side variables go through
++ * CW Hack 24717: ntdll's spawn_process copies __CX_UNIX_<name> into the child's Unix
++ * environment as <name>. Returns the new environment (process heap) or NULL to keep env.
++ */
++static WCHAR *get_app_environment( const WCHAR *imagepath, const WCHAR *env )
++{
++    WCHAR keyname[MAX_PATH + 48], *name = NULL, *data = NULL, *expanded, *newenv = NULL;
++    const WCHAR *app = imagepath, *p;
++    DWORD i, count, max_name, max_data, name_len, size, type;
++    UNICODE_STRING nameW, valueW;
++    SIZE_T len;
++    HKEY key;
++
++    for (p = imagepath; *p; p++) if (*p == '\\' || *p == '/') app = p + 1;
++    if (!*app) return NULL;
++    swprintf( keyname, ARRAY_SIZE(keyname), L"Software\\Wine\\AppDefaults\\%s\\Environment", app );
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, keyname, 0, KEY_QUERY_VALUE, &key )) return NULL;
++    if (RegQueryInfoKeyW( key, NULL, NULL, NULL, NULL, NULL, NULL, &count, &max_name, &max_data, NULL, NULL ) ||
++        !count ||
++        !(name = RtlAllocateHeap( GetProcessHeap(), 0, (max_name + 1) * sizeof(WCHAR) )) ||
++        !(data = RtlAllocateHeap( GetProcessHeap(), 0, max_data + sizeof(WCHAR) )))
++        goto done;
++
++    if (env)  /* a copy RtlSetEnvironmentVariable can grow */
++    {
++        for (p = env; *p; p += wcslen( p ) + 1) ;
++        len = (p + 1 - env) * sizeof(WCHAR);
++        if ((newenv = RtlAllocateHeap( GetProcessHeap(), 0, len ))) memcpy( newenv, env, len );
++    }
++    else RtlCreateEnvironment( TRUE, &newenv );
++    if (!newenv) goto done;
++
++    for (i = 0; i < count; i++)
++    {
++        name_len = max_name + 1;
++        size = max_data;
++        if (RegEnumValueW( key, i, name, &name_len, NULL, &type, (BYTE *)data, &size )) continue;
++        if (!name_len || (type != REG_SZ && type != REG_EXPAND_SZ)) continue;
++        data[size / sizeof(WCHAR)] = 0;  /* registry data need not be null-terminated */
++        RtlInitUnicodeString( &nameW, name );
++        RtlInitUnicodeString( &valueW, data );
++        expanded = NULL;
++        if (type == REG_EXPAND_SZ && valueW.Length)
++        {
++            RtlExpandEnvironmentStrings( newenv, data, valueW.Length / sizeof(WCHAR), NULL, 0, &len );
++            if ((expanded = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
++            {
++                RtlExpandEnvironmentStrings( newenv, data, valueW.Length / sizeof(WCHAR), expanded, len, NULL );
++                RtlInitUnicodeString( &valueW, expanded );
++            }
++        }
++        FIXME( "Gamify: %s gets %s=%s\n", debugstr_w(app), debugstr_w(name),
++               valueW.Length ? debugstr_w(valueW.Buffer) : "(removed)" );
++        RtlSetEnvironmentVariable( &newenv, &nameW, valueW.Length ? &valueW : NULL );
++        RtlFreeHeap( GetProcessHeap(), 0, expanded );
++    }
++
++done:
++    RtlFreeHeap( GetProcessHeap(), 0, name );
++    RtlFreeHeap( GetProcessHeap(), 0, data );
++    RegCloseKey( key );
++    return newenv;
+ }
+ 
+ 
+@@ -145,7 +218,7 @@
+     RTL_USER_PROCESS_PARAMETERS *params;
+     UNICODE_STRING imageW, curdirW, cmdlineW, titleW, desktopW, runtimeW, newdirW;
+     WCHAR imagepath[MAX_PATH];
+-    WCHAR *envW = env;
++    WCHAR *envW = env, *appenv;
+ 
+     if (!GetLongPathNameW( filename, imagepath, MAX_PATH )) lstrcpynW( imagepath, filename, MAX_PATH );
+     if (!GetFullPathNameW( imagepath, MAX_PATH, imagepath, NULL )) lstrcpynW( imagepath, filename, MAX_PATH );
+@@ -162,6 +235,13 @@
+             MultiByteToWideChar( CP_ACP, 0, env, e - (char *)env, envW, lenW );
+     }
+ 
++    /* Gamify: per-program variables from the registry (freed below like the converted copy) */
++    if ((appenv = get_app_environment( imagepath, envW )))
++    {
++        if (envW != env) RtlFreeHeap( GetProcessHeap(), 0, envW );
++        envW = appenv;
++    }
++
+     newdirW.Buffer = NULL;
+     if (cur_dir)
+     {

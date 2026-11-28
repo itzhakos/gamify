@@ -265,7 +265,8 @@ extension Runtime {
     /// Puts in place what the bottle's performance settings need beyond environment
     /// variables: with MetalFX on (D3DMetal bottles) the runtime's nvngx names,
     /// nvngx.dll + nvapi64.dll in system32 and NGXCore\FullPath; and the Mac Driver values
-    /// (RetinaMode, LeftOptionIsAlt/RightOptionIsAlt, ASCIIKeyboardLayout).
+    /// (RetinaMode, LeftOptionIsAlt/RightOptionIsAlt, ASCIIKeyboardLayout); and the per-program
+    /// environment keys of the game fixes and `cross bottle env` (`exeEnvironmentRegistry`).
     /// Cheap when nothing is missing (file checks and a look at user.reg/system.reg), so
     /// it runs before every launch (`runExe`, `steam`), at create and on a settings
     /// change. Needs an initialised prefix (after wineboot); returns what it changed.
@@ -321,9 +322,10 @@ extension Runtime {
                 values.append(Store.RegistryValue(key: Runtime.macDriverKey, name: s.name, data: s.on ? "Y" : "N"))
             }
         }
-        if !values.isEmpty {
-            try applyRegistry(values, in: bottle, base: base)
-            done += values.map { "set \($0.key)\\\($0.name) = \($0.data)" }
+        let exeEnv = exeEnvironmentRegistry(for: bottle, force: force)
+        if !values.isEmpty || !exeEnv.delete.isEmpty || !exeEnv.values.isEmpty {
+            try applyRegistry(values + exeEnv.values, deleting: exeEnv.delete, in: bottle, base: base)
+            done += values.map { "set \($0.key)\\\($0.name) = \($0.data)" } + exeEnv.done
         }
         return done
     }
@@ -377,7 +379,7 @@ enum Registry {
         s.replacingOccurrences(of: "\\", with: "\\\\")
     }
 
-    private static func unescape(_ s: String) -> String {
+    static func unescape(_ s: String) -> String {
         s.replacingOccurrences(of: "\\\\", with: "\\").replacingOccurrences(of: "\\\"", with: "\"")
     }
 }

@@ -138,8 +138,13 @@ public struct Runtime {
     /// already sets one (non-empty): the caller's value wins. Debugging
     /// mode (`BottleConfig.debug`) swaps WINEDEBUG's `-all` for `Debug.wineDebug` and adds
     /// `Debug.environment` (MTL_HUD_ENABLED=1 over the `hud` setting, MTL_HUD_LOG_ENABLED=1),
-    /// again only where the caller sets nothing.
-    public func environment(for bottle: Bottle, base: [String: String] = ProcessInfo.processInfo.environment) throws -> [String: String] {
+    /// again only where the caller sets nothing. `exe`: the program Wine starts as the first
+    /// process (`runExe`); it gets its per-program variables (GameFixes.swift: built-in game
+    /// fixes and `cross bottle env`, `__CX_UNIX_X` as X) over the bottle's settings, again
+    /// unless the caller sets the variable. Programs started by other programs get theirs
+    /// from the registry instead (kernelbase-appdefaults-environment.patch).
+    public func environment(for bottle: Bottle, base: [String: String] = ProcessInfo.processInfo.environment,
+                            exe: String? = nil) throws -> [String: String] {
         var env = base
         let graphics = try self.graphics(for: bottle, base: base)
         let d3dUnix = d3dmetalHome.appendingPathComponent("x86_64-unix")
@@ -201,6 +206,11 @@ public struct Runtime {
         // the performance settings, so its MTL_HUD_ENABLED=1 replaces a `hud` off's 0.
         if bottle.config.debug {
             for (key, value) in Debug.environment where nonEmpty(base[key]) == nil { env[key] = value }
+        }
+        if let exe, let entry = ExeEnvironment.entry(for: exe, config: bottle.config) {
+            for (key, value) in entry.firstProcessVariables where nonEmpty(base[key]) == nil {
+                if let value { env[key] = value } else { env.removeValue(forKey: key) }
+            }
         }
         env["PATH"] = [home.appendingPathComponent("bin").path, base["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
         // winecx-full only: GStreamer's plugin dir and scanner are compiled in as absolute

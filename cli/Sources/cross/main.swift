@@ -38,6 +38,13 @@ cross - bottle manager and launcher for the winecx runtimes
   cross bottle set <name> vendor <hex>|default       GPU vendor id D3DMetal reports (D3DM_VENDOR_ID)
   cross bottle set <name> debug on|off               debugging mode: more Wine output and the Metal HUD
                                                      on screen, its frame lines in each launch log
+  cross bottle env <name>                            per-program environment variables: the built-in game
+                                                     fixes (`cross fixes`) and your own
+  cross bottle env <name> <exe> KEY=VALUE|KEY=|--unset KEY ...
+                                                     your own variable for one program (exe name, e.g. Game.exe):
+                                                     KEY=VALUE sets it (over a game fix's), KEY= forgets yours,
+                                                     --unset KEY removes KEY from the program's environment (a
+                                                     game fix's too); __CX_UNIX_<name> for Unix-side variables
   cross bottle set <name> storage <GB>|unlimited     (also: --storage <GB>)
   cross bottle set <name> location <folder>|default  move the bottle (e.g. to an external drive)
   cross bottle delete <name>
@@ -62,7 +69,9 @@ cross - bottle manager and launcher for the winecx runtimes
   cross programs <bottle> add <exe> [--name <name>] [args...]
   cross programs <bottle> remove <name>
   cross kill  <bottle>                     wineserver -k
-  cross env   <bottle> [--export]          print the environment the bottle runs with
+  cross env   <bottle> [<exe>] [--export]  print the environment the bottle runs with (with <exe>: as the first
+                                           process of a launch of that program, its per-program variables included)
+  cross fixes                              the built-in game fixes: per-program variables every bottle gets
   cross debug export <bottle> [--out <file.zip>] [--since <hours>]
                                            zip logs, crash reports, system info and game logs of the
                                            last <hours> (24) for a problem report (default: ~/Desktop)
@@ -123,6 +132,14 @@ x87 (cross.json "performance.x87") sidecar starts every 32-bit program under run
 Rosetta's slow emulation (32-bit Unity/Mono games); math in binary64 instead of 80-bit. Needs a
 runtime whose ntdll carries src/patches/loader-rosetta-x87.patch (`bottle show` says when it
 does not); X87_PRECISE_FAULTS=1 from the caller for a game that dies with "EmulateForward".
+Per-program environment (cross.json "exeEnvironment" + the built-in game fixes): a program
+started by another Windows program (a Steam game) gets its variables from
+HKCU\\Software\\Wine\\AppDefaults\\<exe>\\Environment, which Gamify keeps up to date before every
+launch and which the runtime's kernelbase merges into the new process (src/patches/
+kernelbase-appdefaults-environment.patch; older runtimes ignore the key, `bottle show` says so).
+A program cross starts itself (`run`, `programs launch`) gets them in its Unix environment, with
+__CX_UNIX_<name> as <name>. Gamify owns every AppDefaults\\<exe>\\Environment key: edit them
+with `bottle env`, not regedit. An empty value removes the variable from the program.
 Honoured from the caller's environment: WINEDEBUG (default -all), WINECX_GRAPHICS (overrides
 cross.json), D3DMETAL_HOME (runtimes/d3dmetal), and any variable a performance setting or
 debugging mode decides (WINEESYNC/WINEMSYNC as a pair, MTL_HUD_ENABLED, MTL_HUD_LOG_ENABLED,
@@ -367,6 +384,43 @@ func main() throws {
                 for line in try runtime.applyPerformance(to: bottle, force: true) { print("\(name): \(line)") }
             }
 
+        case "env":
+            let name = requireArg(args, 1, "bottle name")
+            var bottle = try Bottle.load(name: name, in: project)
+            guard args.count > 2 else {
+                let lines = Bottle.exeEnvironmentLines(bottle.config, runtime: Runtime(project: project, name: bottle.config.runtime))
+                (lines.isEmpty ? ["  (none)"] : lines).forEach { print($0) }
+                return
+            }
+            let exe = GameFixes.exeName(args[2])
+            guard !exe.isEmpty else { fail("missing exe name") }
+            var i = 3
+            while i < args.count {
+                let a = args[i]
+                if a == "--unset" {
+                    let key = requireArg(args, i + 1, "variable name")
+                    guard GameFixes.isValidName(key), !key.contains("=") else { fail("not a variable name: '\(key)'") }
+                    bottle.config.setExeVariable(exe: exe, name: key, value: "")
+                    i += 2
+                    continue
+                }
+                guard let eq = a.dropFirst().firstIndex(of: "=") else { fail("expected KEY=VALUE, KEY= or --unset KEY, not '\(a)'") }
+                let key = String(a[..<eq]), value = String(a[a.index(after: eq)...])
+                guard GameFixes.isValidName(key) else { fail("not a variable name: '\(key)'") }
+                bottle.config.setExeVariable(exe: exe, name: key, value: value.isEmpty ? nil : value)
+                i += 1
+            }
+            if i > 3 { try bottle.saveConfig() }
+            let entry = ExeEnvironment.entry(for: exe, config: bottle.config)
+            print("\(name): \(entry?.exe ?? exe): " + (entry.map { ExeEnvironment.text($0.variables) } ?? "no per-program variables"))
+            guard i > 3 else { return }
+            // into the registry now: a running wineserver uses it for the next program started
+            let runtime = try Runtime.forBottle(bottle, project: project)
+            for line in try runtime.applyExeEnvironment(to: bottle, force: true, removing: entry == nil ? [exe] : []) {
+                print("\(name): \(line)")
+            }
+            if let problem = runtime.exeEnvironmentProblem { print("\(name): note: \(problem)") }
+
         case "delete":
             let name = requireArg(args, 1, "bottle name")
             // from the listing, so a bottle whose image cannot be mounted can be deleted too
@@ -573,8 +627,16 @@ func main() throws {
     case "env":
         let (runtime, bottle) = try loadBottle(requireArg(args, 0, "bottle name"))
         let export = args.contains("--export")
-        for line in Runtime.environmentLines(try runtime.environment(for: bottle), export: export) {
+        let exe = args.dropFirst().first { $0 != "--export" }.map(GameFixes.exeName)
+        for line in Runtime.environmentLines(try runtime.environment(for: bottle, exe: exe), export: export) {
             print(line)
+        }
+
+    case "fixes":
+        for fix in GameFixes.all {
+            print("\(fix.exe)  \(fix.title)")
+            print("    \(ExeEnvironment.text(fix.variables))")
+            print("    \(fix.reason)")
         }
 
     case "debug":
