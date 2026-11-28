@@ -433,6 +433,11 @@ tree already holds by reversing them newest first on a scratch copy of the files
 build scripts' old check, "the patch reverses cleanly on its own", fails for the earlier of two
 stacked patches and then half-applied it again).
 
+Since 2026-11-28 also `kernelbase-appdefaults-environment.patch` (ours): per-program environment
+variables from `HKCU\Software\Wine\AppDefaults\<app.exe>\Environment`, merged by kernelbase's
+`create_process_params` into every process CreateProcess starts; Unix-side ones ride on CW Hack
+24717's `__CX_UNIX_` prefix (section at the end, docs/app.md "Game fixes").
+
 ### win32u-d3dkmt-hwsched.patch (HAGS, CW HACK 24905)
 
 - Wine 10.0's `NtGdiDdDDIQueryAdapterInfo` was a stub returning `STATUS_NOT_IMPLEMENTED` for
@@ -526,3 +531,26 @@ stacked patches and then half-applied it again).
 - Verified with the built runtime (scratch bottle: first process 32 and 64 bit, `x87 sidecar`, a
   child through `start`; Ori in the Steam bottle: HUD "Game Mode On"); no change in Ori's late
   frames on the Mac Studio. docs/app.md "Game Mode".
+
+### kernelbase-appdefaults-environment.patch (per-program environment, 2026-11-28)
+
+- `dlls/kernelbase/process.c`: `get_app_environment` (new) opens
+  `HKCU\Software\Wine\AppDefaults\<file name of the image>\Environment`; `create_process_params`
+  calls it right after converting an ANSI block to Unicode, and replaces the block with the merged
+  copy when the key exists. The base is the caller's block or, for `lpEnvironment` NULL, a copy of
+  the parent's environment (`RtlCreateEnvironment(TRUE)`, what `RtlCreateProcessParametersEx` would
+  have used). Values go through `RtlSetEnvironmentVariable` (names compared without case, an existing
+  variable replaced, a new one appended): REG_SZ as is, REG_EXPAND_SZ through
+  `RtlExpandEnvironmentStrings` against the block being built, an empty value removes the
+  variable, other types are skipped. A `fixme` line names each variable (`Gamify: L"GoWR.exe" gets
+  ...`). About 70 lines; no other file.
+- Covers everything that ends in CreateProcessInternalW (CreateProcessA/W, CreateProcessAsUser,
+  WinExec, ShellExecute, `start`, msvcrt `system`/`_spawn`), in the 64- and the 32-bit kernelbase
+  (32-bit Steam starting a 64-bit game was tested). Not covered: the first process of a launch
+  (`wine game.exe`; Gamify sets its variables in the Unix environment instead) and programs that call
+  `NtCreateUserProcess` / `RtlCreateUserProcess` directly.
+- Unix variables: the patch adds nothing for them. CW Hack 24717 (`dlls/ntdll/unix/process.c`
+  `spawn_process`) already `putenv`s every `__CX_UNIX_<name>=v` of the child's Windows block as
+  `<name>=v` in the forked process before it execs the loader, which is where Rosetta reads
+  `ROSETTA_ADVERTISE_AVX`. 24717 tests the second character after the prefix for `\0`/`=`, so a
+  one-character name is not promoted.
