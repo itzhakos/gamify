@@ -3,7 +3,8 @@
 ## Current state (2026-10-19)
 What is live, in one place; everything below it is the chronological log (dead ends included).
 - **Per-program environment variables + built-in game fixes (God of War Ragnarök first); runtime
-  patch built, not released** (2026-11-28, side session, branch `claude/per-exe-env-b793c9`):
+  patch built, merged into main, not released** (2026-11-28, side session, branch
+  `claude/per-exe-env-b793c9`, merged by the main session without a release at the user's request):
   `src/patches/kernelbase-appdefaults-environment.patch` makes kernelbase's CreateProcess merge
   `HKCU\Software\Wine\AppDefaults\<exe>\Environment` into the new process (REG_SZ sets,
   REG_EXPAND_SZ is expanded against the child's block, an empty value removes; NULL, ANSI and
@@ -28,9 +29,49 @@ What is live, in one place; everything below it is the chronological log (dead e
   0.15 runtime ignoring the key all as expected. The copy differs from 0.15 in 2,370 files, nearly
   all embedded source paths (built from a differently named tree); kernelbase.dll x86_64 `bd3aa1d7…`,
   i386 `c0589e38…`. runtime-version is computed only by package-app.sh (after relocation). A
-  release needs the full DMG (kernelbase changes). **Untested:** GoWR itself / the Steam bottle
-  (main session), the app row on screen, the M1. NOTES conflict hint: this bullet and the main
-  checkout's uncommitted GoWR bullet both go first in this list.
+  release needs the full DMG (kernelbase changes). **GoWR through Steam verified** (main session,
+  user's bottle `Steam`): the branch CLI wrote `AppDefaults\GoWR.exe\Environment` (`reg query`
+  shows both values), Steam on the `winecx-full-exeenv` runtime started the game with `-applaunch
+  2322010` and it reached "Waiting for response from authentication server" with no AVX message box
+  and PsPcSdk.dll not loaded. The key stays in the user's registry (0.15's runtime ignores it).
+  **Not done:** the canonical `runtimes/winecx-full` is still the 0.15 build without the patch; the
+  next release must rebuild it in place (`scripts/build-winecx-full.sh` applies src/patches) and
+  ship a full DMG. **Untested:** gameplay after the PSN link, the app row on screen, the M1.
+- **God of War Ragnarök (Steam 2322010, `GoWR.exe`, D3D12) did not boot; two blockers found, both
+  bypassed by per-game environment (merged as game fixes, bullet above; not released)** (2026-11-28, main session, Mac
+  Studio, user's bottle `Steam` on the installed 0.15, game launched directly with `cross run` and the
+  app's root: `CROSS_ROOT=~/Applications/Gamify.app/Contents/SharedSupport/root CROSS_BOTTLES=~/Library/Application Support/Gamify/bottles`).
+  Steam's launch ran 20 s and exited 0 with no crash report; `+msgbox` shows why.
+  (1) **CPU check**: "requires a CPU that supports these instructions: AVX2 / F16C / FMA not supported".
+  The bottle has `avx off`; `ROSETTA_ADVERTISE_AVX=1` passes it.
+  (2) **PlayStation PC SDK**: then "scePsPcInitialize failed SCE_PSPC_ERROR_UNKOWN 0x8a800111". Steam's
+  install script did install the runtime (`C:\ProgramData\Sony Interactive Entertainment Inc\PSPC_SDK\S22\4.00.00.15`,
+  WinUI 3 + CEF + React Native, 1.1 GB). A `+relay` trace with `RelayFromInclude=PsPcSdk.dll` shows the DLL
+  calling `GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version")` during init and giving up as
+  soon as the export exists (it never starts PsPcSdkCore.exe): a deliberate Wine refusal. The game itself has
+  a skip path (`[PSN] not initialized the PSPC sdk since are running on steamdeck or wine`): `SteamDeck=1`
+  works (what GE-Proton / umu-protonfixes `gamefixes-steam/2322010.py` set). The game's own `getenv("WINE")`
+  check (0x14169a850) does not help in time: it returns false until the PSN-linking code has resolved
+  `SteamAPI_SteamUtils_v010`, so `WINE=1` still loads the SDK. Its debug variables `forceSteamDeck` /
+  `disablePSNAccountLinking` are FNV-hashed cvars; `-forceSteamDeck` on the command line did nothing.
+  (3) **Result** with `SteamDeck=1` + AVX: D3DMetal (HUD "Game Porting Toolkit 3.0") renders at a steady
+  60 fps (GPU ~8.8 ms, 1080p) and the game reaches "Waiting for response from authentication server": the
+  Deck/Wine path links a PSN account over the web (WinHTTP "PSNAccountLinking" to `pss-cloud.net`:
+  auth 200, `newRegistrationURL` 200, then polls `registeredAccount` 404) and opens
+  `https://pss-cloud.net/gs/accounts/v1/ns/gowrpc:register?linkToken=...` with ShellExecuteW ->
+  winebrowser -> the Mac's default browser. The screen offers only Quit; the game continues once the user
+  links the account in the browser (not done: needs the user's PSN sign-in), so gameplay, mouse look in
+  Deck mode (one ProtonDB report says it is off) and performance with the bottle's `cpus = 3` are untested.
+  (4) **Per-game recipe, verified through cmd** (= what a Steam launch option would run): `set SteamDeck=1`,
+  `set __CX_UNIX_ROSETTA_ADVERTISE_AVX=1` (CW Hack 24717 in ntdll's spawn_process promotes `__CX_UNIX_*`
+  Windows variables into the child's Unix environment, where Rosetta reads it), then GoWR.exe: AVX check
+  passed, PsPcSdk.dll never loaded. As a Steam launch option (Windows Steam substitutes `%command%`, as SKIF
+  documents; not tried in Steam here): `cmd /c "set SteamDeck=1&& set __CX_UNIX_ROSETTA_ADVERTISE_AVX=1&& %command%"`.
+  `SteamDeck=1` must not be bottle-wide (every game would take its Steam Deck path). App support therefore
+  needs per-program environment: either Gamify writes Steam launch options (localconfig.vdf, Steam stopped)
+  or a runtime patch injects per-exe variables (e.g. from `HKCU\Software\Wine\AppDefaults\<exe>\Environment`
+  in kernelbase CreateProcess, `__CX_UNIX_` for Unix ones), which would also give per-program `cpus`.
+  The user chose the runtime patch: done in the per-program environment bullet above.
 - **Wolfenstein II (Vulkan only) plays: three MoltenVK patches, a SPIRV-Cross patch, a winemac patch
   and two keyboard settings; released in 0.15** (2026-11-21, main, full DMG, runtime
   `winecx-full-01330e8f6a0e`; docs/updates.md 0.15). Tested on the Studio in the user's bottle `Steam`
