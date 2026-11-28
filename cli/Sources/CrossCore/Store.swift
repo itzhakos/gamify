@@ -280,14 +280,16 @@ extension Store {
 
 extension Runtime {
     /// Writes registry values into the bottle (REGEDIT4 file imported with regedit,
-    /// like `Steam.resetActiveProcess`). Blocks until regedit is done.
-    public func applyRegistry(_ values: [Store.RegistryValue], in bottle: Bottle,
+    /// like `Steam.resetActiveProcess`). Blocks until regedit is done. `deleting`: keys
+    /// (with their subkeys) removed first, so a key can be written anew.
+    public func applyRegistry(_ values: [Store.RegistryValue], deleting: [String] = [], in bottle: Bottle,
                               base: [String: String] = ProcessInfo.processInfo.environment) throws {
-        guard !values.isEmpty else { return }
+        guard !values.isEmpty || !deleting.isEmpty else { return }
         func quoted(_ s: String) -> String {
             "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
         var reg = "REGEDIT4\n"
+        for key in deleting.uniqued() { reg += "\n[-\(key)]\n" }
         for key in values.map(\.key).uniqued() {
             reg += "\n[\(key)]\n"
             for value in values where value.key == key {
@@ -299,7 +301,7 @@ extension Runtime {
         defer { try? FileManager.default.removeItem(at: file) }
         let status = try runWaiting(program: wine.path, arguments: ["regedit", file.path],
                                     environment: try environment(for: bottle, base: base), quiet: true)
-        if status != 0 { warn("regedit exited with \(status) while writing \(values.map(\.name).joined(separator: ", "))") }
+        if status != 0 { warn("regedit exited with \(status) while writing \((values.map(\.name) + deleting).joined(separator: ", "))") }
     }
 
     /// Any installer: an .msi through `msiexec /i`, anything else run directly, with

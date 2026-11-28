@@ -76,6 +76,10 @@ public struct BottleConfig: Codable, Equatable {
     public var performance = PerformanceSettings()
     /// Debugging mode: programs started afterwards log more (Debug.swift, `Debug.environment`).
     public var debug: Bool = false
+    /// The user's own per-program environment variables: exe name -> name -> value ("" removes
+    /// the variable, also a built-in fix's). `cross bottle env`; with the built-in fixes in
+    /// `ExeEnvironment.entries` (GameFixes.swift).
+    public var exeEnvironment: [String: [String: String]] = [:]
 
     public init(runtime: String = Runtime.defaultName, graphics: Graphics = .d3dmetal, graphics32: Graphics32 = .dxmt,
                 graphics9: Graphics9 = Graphics9.standard, storage: BottleStorage? = nil,
@@ -99,6 +103,7 @@ public struct BottleConfig: Codable, Equatable {
         storage = try c.decodeIfPresent(BottleStorage.self, forKey: .storage)
         performance = try c.decodeIfPresent(PerformanceSettings.self, forKey: .performance) ?? PerformanceSettings()
         debug = try c.decodeIfPresent(Bool.self, forKey: .debug) ?? false
+        exeEnvironment = try c.decodeIfPresent([String: [String: String]].self, forKey: .exeEnvironment) ?? [:]
     }
 }
 

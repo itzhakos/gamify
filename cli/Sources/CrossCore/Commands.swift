@@ -94,7 +94,7 @@ extension Runtime {
         let exe = exe.standardizedFileURL
         preparePerformance(bottle, base: base)
         return Invocation(program: wine.path, arguments: [exe.lastPathComponent] + arguments,
-                          environment: try environment(for: bottle, base: base),
+                          environment: try environment(for: bottle, base: base, exe: exe.lastPathComponent),
                           cwd: exe.deletingLastPathComponent().path)
     }
 

@@ -2,6 +2,35 @@
 
 ## Current state (2026-10-19)
 What is live, in one place; everything below it is the chronological log (dead ends included).
+- **Per-program environment variables + built-in game fixes (God of War Ragnarök first); runtime
+  patch built, not released** (2026-11-28, side session, branch `claude/per-exe-env-b793c9`):
+  `src/patches/kernelbase-appdefaults-environment.patch` makes kernelbase's CreateProcess merge
+  `HKCU\Software\Wine\AppDefaults\<exe>\Environment` into the new process (REG_SZ sets,
+  REG_EXPAND_SZ is expanded against the child's block, an empty value removes; NULL, ANSI and
+  Unicode blocks; `__CX_UNIX_<name>` reaches the child's Unix side through CW Hack 24717). New
+  `cli/Sources/CrossCore/GameFixes.swift`: `GameFixes.all` (`GoWR.exe` -> `SteamDeck=1`,
+  `__CX_UNIX_ROSETTA_ADVERTISE_AVX=1`) + the user's own (`cross.json` `exeEnvironment`, CLI `cross
+  bottle env <b> [<exe> KEY=VALUE|KEY=|--unset KEY]`, `cross fixes`, `cross env <b> <exe>`);
+  `applyPerformance` keeps every bottle's `AppDefaults\<exe>\Environment` keys equal to that list
+  before each launch (Gamify owns those keys), and `cross run`/Programs put a first process's
+  variables in its Unix environment (works on old runtimes too). `bottle show` lines (+ a note on a
+  runtime without the patch, `Runtime.hasExeEnvironmentPatch` = both kernelbase.dll contain the key
+  format), debug export `gamify/exe-environment.txt`, app: one "Game fixes" line with hover help
+  under the Performance box (unchanged) for installed games with a fix. Built into
+  **`runtimes/winecx-full-exeenv`** (clone of the 0.15 runtime, source clone
+  `upstream/crossover-sources-25.1.0-exeenv/sources/wine`, build `build/x86_64-full-exeenv`; 3 min
+  29 s of make; apply-patches.sh applied only the new patch on the clone, which held all others).
+  **Measured** with `src/envprobe` in a scratch bottle (docs/app.md "Game fixes", table): a child
+  named GoWR.exe gets `SteamDeck=1` and cpuid AVX/AVX2/F16C/FMA from a 64-bit cmd, from 64- and
+  32-bit parents with NULL, ANSI and Unicode blocks (the fix overrides a block's `SteamDeck=0`);
+  other names get nothing; own variables, empty-value removal, REG_EXPAND_SZ, a 32-bit child, the
+  first-process path (`cross run`), key restore and stale-key removal before a launch, and the stock
+  0.15 runtime ignoring the key all as expected. The copy differs from 0.15 in 2,370 files, nearly
+  all embedded source paths (built from a differently named tree); kernelbase.dll x86_64 `bd3aa1d7…`,
+  i386 `c0589e38…`. runtime-version is computed only by package-app.sh (after relocation). A
+  release needs the full DMG (kernelbase changes). **Untested:** GoWR itself / the Steam bottle
+  (main session), the app row on screen, the M1. NOTES conflict hint: this bullet and the main
+  checkout's uncommitted GoWR bullet both go first in this list.
 - **Wolfenstein II (Vulkan only) plays: three MoltenVK patches, a SPIRV-Cross patch, a winemac patch
   and two keyboard settings; released in 0.15** (2026-11-21, main, full DMG, runtime
   `winecx-full-01330e8f6a0e`; docs/updates.md 0.15). Tested on the Studio in the user's bottle `Steam`
