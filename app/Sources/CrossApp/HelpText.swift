@@ -248,7 +248,9 @@ enum HelpText {
     static let gameFixes = """
         Fixes Gamify applies by itself to these games: a few settings only that game gets, so \
         the rest of the bottle is not affected. Nothing to turn on; play the game from Steam as \
-        usual. Gamify puts them in place whenever it starts Steam or a program in this bottle.
+        usual. Gamify puts them in place whenever it starts Steam or a program in this bottle. \
+        Where a fix needs Steam Input, Gamify turns it on for that game in Steam's settings when \
+        it starts Steam, unless you already chose a setting there.
         """
     static let gameFixesOldRuntime = """
         This bottle's runtime is older than these fixes: games Steam starts do not get them yet. \

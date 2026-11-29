@@ -674,7 +674,10 @@ struct GameFixesRow: View {
         Group {
             if !entries.isEmpty {
                 let oldRuntime = model.exeEnvironmentProblem(for: bottle) != nil
-                let details = entries.map { e in "\(e.fix?.title ?? e.exe): \(ExeEnvironment.text(e.variables))" }
+                let details = entries.map { e in
+                    "\(e.fix?.title ?? e.exe): \(ExeEnvironment.text(e.variables))"
+                        + (e.fix?.steamInput == true ? "; Steam Input on (a controller only works through it)" : "")
+                }
                 Label("Game fixes: " + entries.map { $0.fix?.game ?? $0.exe }.joined(separator: ", ")
                       + (oldRuntime ? " (needs a newer runtime for games Steam starts)" : ""),
                       systemImage: "wrench.and.screwdriver")

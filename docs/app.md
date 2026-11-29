@@ -1182,7 +1182,7 @@ one constant or function per text, grouped by view as below). *Italics* stand fo
 
 | Control | Help text |
 |---|---|
-| Game fixes line | Fixes Gamify applies by itself to these games: a few settings only that game gets, so the rest of the bottle is not affected. Nothing to turn on; play the game from Steam as usual. Gamify puts them in place whenever it starts Steam or a program in this bottle. (Then each game and its variables.) |
+| Game fixes line | Fixes Gamify applies by itself to these games: a few settings only that game gets, so the rest of the bottle is not affected. Nothing to turn on; play the game from Steam as usual. Gamify puts them in place whenever it starts Steam or a program in this bottle. Where a fix needs Steam Input, Gamify turns it on for that game in Steam's settings when it starts Steam, unless you already chose a setting there. (Then each game and its variables, and "Steam Input on" where it applies.) |
 | Game fixes line (old runtime) | This bottle's runtime is older than these fixes: games Steam starts do not get them yet. Download the full Gamify installer (the disk image) to get the newer runtime. |
 
 ### BottleView.swift: StorageSizeField (New Bottle and StorageSheet)
@@ -2029,5 +2029,42 @@ removes it from GoWR.exe (AVX stays) and `SteamDeck=` restores the fix. `cross e
 GoWR.exe` has `SteamDeck=1` and `ROSETTA_ADVERTISE_AVX=1`, `cross env envtest` neither; `--unset
 MTL_HUD_ENABLED` on other.exe drops the bottle's `MTL_HUD_ENABLED=0` from `cross env envtest
 other.exe` only. A new bottle on the patched runtime boots (wineboot) normally.
-**Not tested:** God of War Ragnarök itself and anything in the user's Steam bottle (the main session
-does that); the app's row on screen (built, not looked at); the M1.
+**Not tested here:** God of War Ragnarök itself (below), the app's row on screen, the M1.
+
+### Steam Input (`GameFix.steamInput`, 2026-11-29)
+On its Steam Deck path God of War Ragnarök reads the controller only through Steam Input's API
+(action sets). With no per-game value in Steam (the default for a PlayStation pad) Steam's
+controller.txt said `No cached sticky mapping in GetActionSetHandle. Native Steam Controller support
+won't work.` and `Loaded Config for Local Override Path for App ID 2322010, Controller 0:
+controller_base/empty.vdf`: Steam found the USB DualShock 4 (`054c 09cc`, XInput slot 0) but gave
+the game an empty layout, so the game saw no controller. With Steam Input forced on (Properties >
+Controller > Enable Steam Input, i.e. `UserLocalConfigStore/apps/2322010/UseSteamControllerConfig
+"2"` in `userdata/<account>/config/localconfig.vdf`) Steam fetched the game's official layout
+(`Loaded Config for Local Selection Path ... steamapps\workshop\content\241100\3324037238\...`), the
+"sticky mapping" lines were gone and the game showed PlayStation button prompts and played with the
+pad. A fix with `steamInput: true` (GoWR's) makes `Runtime.steam(in:)` write that value into every
+account's localconfig.vdf while Steam is not running (Steam holds the file in memory and writes it
+back when it quits), only for a game without a value (the user may have chosen otherwise in Steam).
+`Steam.forcingSteamInput` only inserts lines (an app block, or the key in an existing one, or an
+`apps` block), so the rest of the file stays byte for byte; checked on synthetic files (no `apps`,
+app block without the key, app with `"0"` = untouched, no `UserLocalConfigStore` = untouched,
+escaped strings) and on the user's real file (the result equals the hand edit that worked; a second
+pass changes nothing). `cross fixes`, `bottle show` and the app's hover help say "Steam Input on".
+
+### God of War Ragnarök played (2026-11-29, Mac Studio M4 Max, 3440x1440 60 Hz, user's bottle `Steam`, `runtimes/winecx-full-exeenv` through a test CROSS_ROOT)
+Launched from Steam's library with the built-in fix (+ `__CX_UNIX_MTL_HUD_ENABLED=1`,
+`__CX_UNIX_MTL_HUD_LOG_ENABLED=1` as the user's own variables for the measurement, which also showed
+that `__CX_UNIX_` variables override the bottle's `MTL_HUD_ENABLED=0`): first-run image calibration,
+main menu, the opening, the sled ride and the first forest fight, ~34 min played by the user with a
+USB DualShock 4. Metal HUD log over the first 30 min: 107,843 frames, 59.9 fps (vsync 60), 0.1% of
+present intervals > 20 ms, one > 33 ms (50 ms), GPU 13.8 ms/frame mean (12-15.8 in gameplay),
+game CPU 140-230% (the bottle's `cpus = 3` never bound), 12-14.7 GB resident, autosaves written, no
+errors in the launch log, clean exit (Steam logged "Game process removed"). Graphics preset not
+checked (the game's settings file is binary).
+The PSN account was not linked: for this session the game's own network was blocked with the
+user's variable `http_proxy=http://127.0.0.1:9` (Wine's winhttp reads it), after which the game
+went straight to the menu instead of "Waiting for response from authentication server". That is a
+test setup, not part of the fix: with the fix alone the game waits for the browser link once.
+Two Steam traps on the way: killing GoWR.exe from the shell made Steam abort ("fatal stalled
+cross-thread pipe"), and after two of the user's exits Steam never logged "Game process removed",
+so it ignored the next launch until it was restarted.

@@ -11,6 +11,9 @@ public struct GameFix: Equatable {
     public let variables: [String: String]
     /// Why, in one line.
     public let reason: String
+    /// Steam Input forced on for `steamAppID` (Steam's Properties > Controller > Enable Steam
+    /// Input), written into Steam's own settings when Gamify starts Steam (SteamInputSetting.swift).
+    public var steamInput: Bool = false
 
     /// "God of War Ragnarök (Steam 2322010)".
     public var title: String { steamAppID.map { "\(game) (Steam \($0))" } ?? game }
@@ -35,10 +38,14 @@ public enum GameFixes {
         // Sony's PsPcSdk.dll sees ntdll's wine_get_version and scePsPcInitialize fails 0x8a800111.
         // SteamDeck=1 makes the game skip the SDK and link PSN through the browser (what
         // GE-Proton's protonfixes gamefixes-steam/2322010.py sets). Bottle-wide SteamDeck=1 would
-        // put every game on its Steam Deck path, hence per program.
+        // put every game on its Steam Deck path, hence per program. On that path the game reads
+        // the controller through Steam Input's API only: with Steam's default for a PlayStation
+        // pad (no per-game value) Steam loaded an empty layout and the game saw no controller;
+        // forced on, Steam fetched the game's official layout and the pad worked (2026-11-29).
         GameFix(exe: "GoWR.exe", game: "God of War Ragnarök", steamAppID: 2322010,
                 variables: ["SteamDeck": "1", "__CX_UNIX_ROSETTA_ADVERTISE_AVX": "1"],
-                reason: "needs AVX2 (Rosetta reports it with ROSETTA_ADVERTISE_AVX=1), and Sony's PlayStation PC SDK quits under Wine unless the game takes its Steam Deck path (SteamDeck=1: link the PSN account in the browser)"),
+                reason: "needs AVX2 (Rosetta reports it with ROSETTA_ADVERTISE_AVX=1), and Sony's PlayStation PC SDK quits under Wine unless the game takes its Steam Deck path (SteamDeck=1: link the PSN account in the browser), where it reads controllers through Steam Input only",
+                steamInput: true),
     ]
 
     /// CW Hack 24717's prefix: ntdll copies `__CX_UNIX_<name>=v` of a new process's Windows
@@ -228,7 +235,7 @@ extension Bottle {
     public static func exeEnvironmentLines(_ config: BottleConfig, runtime: Runtime? = nil) -> [String] {
         var lines = ExeEnvironment.entries(for: config).map { e -> String in
             var from: [String] = []
-            if let fix = e.fix { from.append("game fix: \(fix.title)") }
+            if let fix = e.fix { from.append("game fix: \(fix.title)" + (fix.steamInput ? ", Steam Input on" : "")) }
             if !e.own.isEmpty { from.append("yours: \(ExeEnvironment.text(e.own))") }
             return "  " + e.exe.padding(toLength: max(12, e.exe.count + 1), withPad: " ", startingAt: 0)
                 + ExeEnvironment.text(e.variables) + "  (" + from.joined(separator: "; ") + ")"

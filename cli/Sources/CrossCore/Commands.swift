@@ -123,6 +123,8 @@ extension Runtime {
         if !Steam.processes(in: bottle).isRunning {
             try Steam.resetActiveProcess(in: bottle, runtime: self, environment: env)
             Steam.clearLocks(in: bottle)
+            // Steam rewrites localconfig.vdf from memory when it quits: edit it only now.
+            Steam.applySteamInputFixes(in: bottle)
         }
         return Invocation(program: wine.path, arguments: ["steam.exe"] + Runtime.steamFlags + arguments,
                           environment: env, cwd: bottle.steamDir.path)

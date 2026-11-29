@@ -636,6 +636,7 @@ func main() throws {
         for fix in GameFixes.all {
             print("\(fix.exe)  \(fix.title)")
             print("    \(ExeEnvironment.text(fix.variables))")
+            if fix.steamInput { print("    Steam Input on for the game (set in Steam's settings when Gamify starts Steam, unless already chosen)") }
             print("    \(fix.reason)")
         }
 
