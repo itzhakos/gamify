@@ -2,9 +2,27 @@
 
 ## Current state (2026-10-19)
 What is live, in one place; everything below it is the chronological log (dead ends included).
+- **God of War Ragnarök plays; released in 0.16** (2026-11-29, main, full DMG, runtime
+  `winecx-full-d26fb92b3244`; docs/updates.md 0.16, docs/app.md "God of War Ragnarök played").
+  The user played ~34 min from Steam on the Studio: 59.9 fps over 30 min at 3440x1440 (vsync 60),
+  0.1% of frames > 20 ms, GPU 13.8 ms mean, CPU 140-230% (the bottle's `cpus = 3` did not bind),
+  autosaves fine. Two more findings: (1) on its Steam Deck path the game reads controllers only
+  through Steam Input's API; with Steam's default for a PlayStation pad it got an empty layout
+  ("No cached sticky mapping ... Native Steam Controller support won't work"), so the fix now also
+  forces Steam Input on (`GameFix.steamInput`: `UseSteamControllerConfig "2"` in each account's
+  localconfig.vdf, written by `Runtime.steam(in:)` while Steam is not running, only when the game has
+  no value); Steam then fetched the official layout and the USB DualShock 4 worked. (2) The PSN link
+  was never done: for the session the game's network was blocked with the user's own variable
+  `http_proxy=http://127.0.0.1:9` for GoWR.exe (Wine's winhttp reads it), and the game then skipped
+  "Waiting for response from authentication server" and went to the menu. The user chose to keep it
+  in their bottle (plays offline, no PSN link); not part of the fix. Steam traps: killing GoWR.exe from the shell
+  made Steam abort ("fatal stalled cross-thread pipe"); twice Steam missed a game exit and ignored
+  the next launch until restarted. Retired the same day (superseded by the in-place build):
+  `runtimes/winecx-full-exeenv`, `build/x86_64-full-exeenv`, `upstream/crossover-sources-25.1.0-exeenv`
+  (~5 GB). Untested: the M1, the app's "Game fixes" row on screen, linking PSN through the browser.
 - **Per-program environment variables + built-in game fixes (God of War Ragnarök first); runtime
-  patch built, merged into main, not released** (2026-11-28, side session, branch
-  `claude/per-exe-env-b793c9`, merged by the main session without a release at the user's request):
+  patch built, merged into main, released in 0.16** (2026-11-28, side session, branch
+  `claude/per-exe-env-b793c9`, merged by the main session):
   `src/patches/kernelbase-appdefaults-environment.patch` makes kernelbase's CreateProcess merge
   `HKCU\Software\Wine\AppDefaults\<exe>\Environment` into the new process (REG_SZ sets,
   REG_EXPAND_SZ is expanded against the child's block, an empty value removes; NULL, ANSI and
@@ -34,11 +52,9 @@ What is live, in one place; everything below it is the chronological log (dead e
   shows both values), Steam on the `winecx-full-exeenv` runtime started the game with `-applaunch
   2322010` and it reached "Waiting for response from authentication server" with no AVX message box
   and PsPcSdk.dll not loaded. The key stays in the user's registry (0.15's runtime ignores it).
-  **Not done:** the canonical `runtimes/winecx-full` is still the 0.15 build without the patch; the
-  next release must rebuild it in place (`scripts/build-winecx-full.sh` applies src/patches) and
-  ship a full DMG. **Untested:** gameplay after the PSN link, the app row on screen, the M1.
+  (Rebuilt in place and shipped in 0.16, bullet above.)
 - **God of War Ragnarök (Steam 2322010, `GoWR.exe`, D3D12) did not boot; two blockers found, both
-  bypassed by per-game environment (merged as game fixes, bullet above; not released)** (2026-11-28, main session, Mac
+  bypassed by per-game environment (game fixes, released in 0.16, bullets above)** (2026-11-28, main session, Mac
   Studio, user's bottle `Steam` on the installed 0.15, game launched directly with `cross run` and the
   app's root: `CROSS_ROOT=~/Applications/Gamify.app/Contents/SharedSupport/root CROSS_BOTTLES=~/Library/Application Support/Gamify/bottles`).
   Steam's launch ran 20 s and exited 0 with no crash report; `+msgbox` shows why.

@@ -331,3 +331,25 @@ keyboard in games", checked. Steam started on the installed runtime refreshed th
 Wolfenstein II launched from Steam with macOS on Hebrew: main menu "[R] PROGRESSION SLOT" (was
 "[*]"), 0 `[mvk-error]`, the installed runtime's libMoltenVK/winemac.so and Steam's
 GameOverlayRenderer64.dll in the game.
+
+## 0.16 (2026-11-29): God of War Ragnarök, per-program environment, a full-DMG update
+
+The runtime changed in kernelbase.dll (both PE arches, src/patches/kernelbase-appdefaults-environment.patch:
+CreateProcess merges `HKCU\Software\Wine\AppDefaults\<exe>\Environment` into the new process), so
+`runtime-version` changes and installed copies fetch the DMG. The app adds the built-in game fixes
+(`GameFixes.all`, first God of War Ragnarök: `SteamDeck=1`, `__CX_UNIX_ROSETTA_ADVERTISE_AVX=1`, Steam
+Input forced on for app 2322010 in localconfig.vdf when Gamify starts Steam), the user's own
+per-program variables (`cross bottle env`) and the "Game fixes" line under the Performance box
+(docs/app.md "Game fixes"). Built like 0.15: `runtimes/winecx-full` rebuilt in place
+(`scripts/build-winecx-full.sh`; apply-patches.sh applied only the new patch; the 0.15 tree kept as an
+APFS clone `runtimes/winecx-full-0.15`); smoke test on the new runtime in a scratch bottle: a probe named
+GoWR.exe started by cmd got `SteamDeck=1` and cpuid AVX/AVX2/F16C/FMA, the same probe as other.exe
+nothing.
+
+Shipped: `runtime-version` `winecx-full-01330e8f6a0e` -> `winecx-full-d26fb92b3244`, DMG 579 MB.
+Installed on the Mac Studio with the helper's steps from the release DMG (SHA-256 checked against
+latest.json, `ditto`, quarantine cleared, swap, ad hoc re-sign with the designated requirement,
+lsregister): `bottle show Steam` on the installed root has no "older runtime" note; Steam started
+on the installed runtime (its wineserver, its D3DMetal in the game) launched God of War Ragnarök,
+which went into gameplay with the user's DualShock 4 (the gameplay session itself, 60 fps at
+3440x1440, is in docs/app.md "God of War Ragnarök played").
