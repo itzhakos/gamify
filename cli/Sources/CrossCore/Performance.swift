@@ -34,6 +34,52 @@ public enum X87Mode: String, Codable, CaseIterable {
     case sidecar
 }
 
+/// A screen size programs in a bottle see instead of the Mac's own: "2560x1440" in cross.json and
+/// on the command line.
+public struct ScreenSize: Codable, Equatable, Hashable {
+    public let width: Int
+    public let height: Int
+
+    /// win32u takes 320x200 and up; a size that does not fit the Mac's screen is ignored there.
+    public init?(width: Int, height: Int) {
+        guard (320...16384).contains(width), (200...16384).contains(height) else { return nil }
+        self.width = width
+        self.height = height
+    }
+
+    /// "2560x1440" (also "2560X1440" and "2560×1440").
+    public init?(_ text: String) {
+        let parts = text.lowercased().replacingOccurrences(of: "×", with: "x")
+            .split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
+        self.init(width: w, height: h)
+    }
+
+    public var text: String { "\(width)x\(height)" }
+
+    public init(from decoder: Decoder) throws {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        guard let size = ScreenSize(text) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not a screen size: \(text)"))
+        }
+        self = size
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(text)
+    }
+
+    /// The 16:9 sizes the app offers, largest first.
+    public static let wide: [ScreenSize] = [(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720)]
+        .compactMap { ScreenSize(width: $0.0, height: $0.1) }
+
+    /// The 16:9 sizes that fit a screen of `width` x `height` and are not that screen itself.
+    public static func wideChoices(fittingWidth width: Int, height: Int) -> [ScreenSize] {
+        wide.filter { $0.width <= width && $0.height <= height && !($0.width == width && $0.height == height) }
+    }
+}
+
 /// Per-bottle performance settings, `performance` in cross.json. Every field has a
 /// default, so a cross.json without the key (or with only some fields) loads unchanged.
 /// Mapping (docs/app.md "Performance settings"): environment variables through
@@ -86,6 +132,15 @@ public struct PerformanceSettings: Codable, Equatable {
     public var latinLayout: Bool = true
     /// D3DM_VENDOR_ID override; nil: 0x10DE (NVIDIA) while `metalfx` is on, else D3DMetal's own.
     public var vendorID: UInt32?
+    /// WINEEMULATEDMODE=<width>x<height> (src/patches/win32u-emulated-mode.patch): programs see a
+    /// screen of this size, the Mac's display keeps its mode and a full-screen window is stretched
+    /// over it; nil: the Mac's screen. For a 16:9 Steam Link / Remote Play picture from an
+    /// ultrawide monitor (docs/steam-link.md). The size is fixed by the first program started in
+    /// the bottle, so it changes when everything in the bottle has quit.
+    public var screen: ScreenSize?
+    /// Steam only. Off: steam.exe gets -nobigpicture and stays in its desktop window when a Steam
+    /// Link client connects; Big Picture is slow under Wine and Rosetta.
+    public var bigPicture: Bool = true
 
     public init() {}
 
@@ -106,6 +161,9 @@ public struct PerformanceSettings: Codable, Equatable {
         optionAlt = try c.decodeIfPresent(Bool.self, forKey: .optionAlt) ?? true
         latinLayout = try c.decodeIfPresent(Bool.self, forKey: .latinLayout) ?? true
         vendorID = try c.decodeIfPresent(UInt32.self, forKey: .vendorID)
+        // a size this build cannot read (hand-edited cross.json) is no size, not a broken bottle
+        screen = (try? c.decodeIfPresent(String.self, forKey: .screen)).flatMap { $0 }.flatMap(ScreenSize.init)
+        bigPicture = try c.decodeIfPresent(Bool.self, forKey: .bigPicture) ?? true
     }
 
     public static let nvidiaVendorID: UInt32 = 0x10DE
@@ -148,6 +206,7 @@ public struct PerformanceSettings: Codable, Equatable {
             "D3DM_MAX_FPS": nil,
             // DXMT's NVIDIA extensions: nvapi + its NGX shim (DLSS -> MetalFX temporal scaler)
             "DXMT_ENABLE_NVEXT": graphics == .dxmt && metalfx ? "1" : nil,
+            "WINEEMULATEDMODE": screen?.text,
         ]
         if d3dmetal, let raytracing { env["D3DM_SUPPORT_DXR"] = raytracing ? "1" : "0" }
         if d3dmetal, let maxFPS, maxFPS > 0 { env["D3DM_MAX_FPS"] = String(maxFPS) }
@@ -168,22 +227,36 @@ extension Runtime {
 
     /// Whether this runtime's ntdll starts i386 processes through ROSETTA_X87_PATH
     /// (src/patches/loader-rosetta-x87.patch): its ntdll.so names the handshake variable.
-    /// Read once per ntdll.so file (path, size and date), so a rebuilt runtime is looked at again.
     public var hasX87SidecarLoader: Bool {
-        let ntdll = unixDir.appendingPathComponent("ntdll.so")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: ntdll.path) else { return false }
-        let key = "\(ntdll.path)|\(attrs[.size] ?? 0)|\((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
-        Runtime.x87LoaderLock.lock()
-        defer { Runtime.x87LoaderLock.unlock() }
-        if let known = Runtime.x87LoaderCache[key] { return known }
-        let found = (try? Data(contentsOf: ntdll, options: .mappedIfSafe))
-            .map { $0.range(of: Data("X87_SIDECAR_BOOTSTRAP".utf8)) != nil } ?? false
-        Runtime.x87LoaderCache[key] = found
+        Runtime.file(unixDir.appendingPathComponent("ntdll.so"), contains: "X87_SIDECAR_BOOTSTRAP")
+    }
+
+    /// Whether a runtime file carries a patch, told by a string the patch adds to it. Read once
+    /// per file (path, size and date) and string, so a rebuilt runtime is looked at again.
+    static func file(_ url: URL, contains marker: String) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        let key = "\(url.path)|\(attrs[.size] ?? 0)|\((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)|\(marker)"
+        Runtime.markerLock.lock()
+        defer { Runtime.markerLock.unlock() }
+        if let known = Runtime.markerCache[key] { return known }
+        let found = (try? Data(contentsOf: url, options: .mappedIfSafe))
+            .map { $0.range(of: Data(marker.utf8)) != nil } ?? false
+        Runtime.markerCache[key] = found
         return found
     }
 
-    private static var x87LoaderCache: [String: Bool] = [:]
-    private static let x87LoaderLock = NSLock()
+    private static var markerCache: [String: Bool] = [:]
+    private static let markerLock = NSLock()
+
+    /// Whether this runtime's win32u reads WINEEMULATEDMODE (src/patches/win32u-emulated-mode.patch).
+    public var hasEmulatedMode: Bool {
+        Runtime.file(unixDir.appendingPathComponent("win32u.so"), contains: "WINEEMULATEDMODE")
+    }
+
+    /// Why the `screen` setting does nothing in a bottle on this runtime, nil when it works.
+    public var screenProblem: String? {
+        hasEmulatedMode ? nil : "the \(name) runtime cannot give programs another screen size (it needs a runtime built with win32u-emulated-mode.patch)"
+    }
 
     /// The sidecar bottles with `x87 = sidecar` run their i386 processes under: nil unless this
     /// runtime carries the loader patch and runtimes/x87sidecar holds the binary.

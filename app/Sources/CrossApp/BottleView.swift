@@ -576,6 +576,20 @@ struct PerformanceBox: View {
                 set: { setting(\.x87).wrappedValue = $0 ? .sidecar : .off })
     }
 
+    /// Screen: the Mac's (nil) or a 16:9 size that fits this Mac's main screen as the bottle sees
+    /// it (points, or pixels with Retina on), plus the bottle's own value when it is something
+    /// else (set with the CLI, or on another Mac).
+    private var screenChoices: [ScreenSize] {
+        let screen = NSScreen.main
+        let scale = bottle.config.performance.retina ? (screen?.backingScaleFactor ?? 1) : 1
+        let size = screen?.frame.size ?? .zero
+        var sizes = ScreenSize.wideChoices(fittingWidth: Int(size.width * scale), height: Int(size.height * scale))
+        if let own = bottle.config.performance.screen, !sizes.contains(own) { sizes.insert(own, at: 0) }
+        return sizes
+    }
+
+    private var steamInstalled: Bool { Steam.isInstalled(in: bottle) }
+
     /// Ray tracing: 0 = D3DMetal's default, 1 = on, 2 = off.
     private var raytracing: Binding<Int> {
         Binding(get: { bottle.config.performance.raytracing.map { $0 ? 1 : 2 } ?? 0 },
@@ -641,9 +655,23 @@ struct PerformanceBox: View {
                         .help(HelpText.perfOptionAlt)
                     Toggle("English keyboard in games", isOn: setting(\.latinLayout))
                         .help(HelpText.perfLatinLayout)
+                    let screenProblem = model.screenProblem(for: bottle)
+                    Picker("Screen", selection: setting(\.screen)) {
+                        Text("The Mac's").tag(ScreenSize?.none)
+                        ForEach(screenChoices, id: \.self) { size in
+                            Text(verbatim: "\(size.width) × \(size.height)").tag(ScreenSize?.some(size))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .disabled(screenProblem != nil && bottle.config.performance.screen == nil)
+                    .help(screenProblem == nil ? HelpText.perfScreen : HelpText.perfScreenUnavailable)
+                    Toggle("Steam Big Picture", isOn: setting(\.bigPicture))
+                        .disabled(!steamInstalled)
+                        .help(steamInstalled ? HelpText.perfBigPicture : HelpText.perfBigPictureNoSteam)
                     Spacer(minLength: 0)
                 }
-                Text("Applies to programs started afterwards; change Sync, Retina and the keyboard switches only while nothing runs in this bottle.")
+                Text("Applies to programs started afterwards; change Sync, Retina, Screen and the keyboard switches only while nothing runs in this bottle.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .font(.callout)

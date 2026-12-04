@@ -35,6 +35,11 @@ cross - bottle manager and launcher for the winecx runtimes
   cross bottle set <name> optionalt on|off           Option keys are Alt in Windows programs (default on)
   cross bottle set <name> latinlayout on|off         Windows programs get the ABC/U.S. layout while macOS has
                                                      a non-Latin one (Hebrew, Russian...) selected (default on)
+  cross bottle set <name> screen <W>x<H>|off         the screen programs see, e.g. 2560x1440 for a 16:9 Steam
+                                                     Link picture from an ultrawide Mac screen (WINEEMULATEDMODE;
+                                                     off = the Mac's screen); change it with nothing running
+  cross bottle set <name> bigpicture on|off          off: Steam keeps its desktop window when a Steam Link
+                                                     client connects (steam.exe -nobigpicture; default on)
   cross bottle set <name> vendor <hex>|default       GPU vendor id D3DMetal reports (D3DM_VENDOR_ID)
   cross bottle set <name> debug on|off               debugging mode: more Wine output and the Metal HUD
                                                      on screen, its frame lines in each launch log
@@ -354,6 +359,15 @@ func main() throws {
                 bottle.config.performance.optionAlt = parseSwitch(value, key)
             case "latinlayout":
                 bottle.config.performance.latinLayout = parseSwitch(value, key)
+            case "screen", "screensize":
+                if ["off", "default", "mac", "none"].contains(value.lowercased()) {
+                    bottle.config.performance.screen = nil
+                } else {
+                    guard let size = ScreenSize(value) else { fail("screen must be a size like 2560x1440, or off for the Mac's own screen, not '\(value)'") }
+                    bottle.config.performance.screen = size
+                }
+            case "bigpicture":
+                bottle.config.performance.bigPicture = parseSwitch(value, key)
             case "vendor", "vendorid":
                 if value.lowercased() == "default" {
                     bottle.config.performance.vendorID = nil
@@ -361,7 +375,7 @@ func main() throws {
                     guard let id = PerformanceSettings.parseVendorID(value) else { fail("vendor must be a hex id like 0x10DE or default, not '\(value)'") }
                     bottle.config.performance.vendorID = id
                 }
-            default: fail("unknown setting '\(key)' (graphics, graphics32, graphics9, storage, location, sync, metalfx, avx, cpus, x87, raytracing, maxfps, hud, retina, optionalt, latinlayout, vendor, debug)")
+            default: fail("unknown setting '\(key)' (graphics, graphics32, graphics9, storage, location, sync, metalfx, avx, cpus, x87, raytracing, maxfps, hud, retina, optionalt, latinlayout, screen, bigpicture, vendor, debug)")
             }
             try bottle.saveConfig()
             let cpusKey = ["cpus", "cpu", "cores"].contains(key.lowercased())
@@ -370,6 +384,14 @@ func main() throws {
             if x87Key, bottle.config.performance.x87 == .sidecar,
                let problem = Runtime(project: project, name: bottle.config.runtime).x87SidecarProblem {
                 print("\(name): x87 sidecar has no effect yet: \(problem)")
+            }
+            if ["screen", "screensize"].contains(key.lowercased()) {
+                if bottle.config.performance.screen != nil,
+                   let problem = Runtime(project: project, name: bottle.config.runtime).screenProblem {
+                    print("\(name): screen has no effect yet: \(problem)")
+                } else {
+                    print("\(name): the screen size changes once every program in the bottle has quit")
+                }
             }
             if ["graphics32", "graphics9"].contains(key.lowercased()) {
                 if bottle.config.graphics != .d3dmetal {

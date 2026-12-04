@@ -7,6 +7,9 @@ extension Runtime {
     /// The Steam flags every launch needs: -noverifyfiles keeps the webhelper shim in
     /// place, CEF's sandbox does not work under Wine.
     public static let steamFlags = ["-noverifyfiles", "-no-cef-sandbox"]
+    /// For a bottle with `bigPicture` off: steamui.dll logs "forcing desktopui via -nobigpicture"
+    /// and Steam keeps its desktop window when a Steam Link client connects.
+    public static let steamNoBigPictureFlag = "-nobigpicture"
 
     /// Loads a bottle this runtime instance drives and checks the runtime. Prefer
     /// `Runtime.loadBottle(_:in:)`, which picks the runtime from the bottle's config.
@@ -126,7 +129,11 @@ extension Runtime {
             // Steam rewrites localconfig.vdf from memory when it quits: edit it only now.
             Steam.applySteamInputFixes(in: bottle)
         }
-        return Invocation(program: wine.path, arguments: ["steam.exe"] + Runtime.steamFlags + arguments,
+        var flags = Runtime.steamFlags
+        if !bottle.config.performance.bigPicture, !arguments.contains(Runtime.steamNoBigPictureFlag) {
+            flags.append(Runtime.steamNoBigPictureFlag)
+        }
+        return Invocation(program: wine.path, arguments: ["steam.exe"] + flags + arguments,
                           environment: env, cwd: bottle.steamDir.path)
     }
 

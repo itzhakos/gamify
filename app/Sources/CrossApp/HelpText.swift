@@ -242,6 +242,18 @@ enum HelpText {
         and the other letter keys. French, German and other Latin layouts stay as they are. \
         Turn it off to type Hebrew or Russian inside Windows programs.
         """
+    static let perfScreen = """
+        The screen size programs in this bottle see. Pick a 16:9 size to get a 16:9 picture on a         phone, tablet or TV through Steam Link (Remote Play) from an ultrawide or 16:10 Mac         screen; games then offer it as their full-screen resolution. The Mac's own display does         not change: here a full-screen game is stretched over the whole screen, so use it for         streaming, not for playing at the Mac. Change it only while nothing runs in this bottle.
+        """
+    static let perfScreenUnavailable = """
+        Gives programs in this bottle another screen size, for a 16:9 Steam Link picture from         an ultrawide Mac screen. This bottle's runtime cannot do it yet; it comes with the next         full Gamify update.
+        """
+    static let perfBigPicture = """
+        Steam switches to Big Picture when a phone, tablet or TV connects through Steam Link.         Off: Steam stays in its normal window, which is much lighter on a Mac; you then start         a game by tapping it in that window. Takes effect the next time Steam starts.
+        """
+    static let perfBigPictureNoSteam = """
+        Whether Steam switches to Big Picture when a Steam Link device connects. Steam is not         installed in this bottle.
+        """
 
     // MARK: - BottleView: GameFixesRow
 

@@ -953,6 +953,8 @@ CW HACK 24905, another session's work in src/patches).
 | `optionAlt` | on | `HKCU\Software\Wine\Mac Driver\LeftOptionIsAlt` + `RightOptionIsAlt = Y` / `N` | Since 2026-11-21. Wine's own default sends nothing for Option (`kVK_Option` has no vkey) and makes Command the Alt key; on: Option is Alt too (Wolfenstein II's lean is Left Alt). Read at process start, like RetinaMode. |
 | `latinLayout` | on | `HKCU\Software\Wine\Mac Driver\ASCIIKeyboardLayout = Y` / `N` (src/patches/winemac-ascii-keyboard-layout.patch) | Since 2026-11-21. While the selected macOS layout is not ASCII-capable (Hebrew, Russian, Arabic, Greek...), Windows programs get the ASCII-capable one next to it (ABC/U.S.) for key mapping, ToUnicode and the HKL; AZERTY/QWERTZ stay. Wolfenstein II on Hebrew dropped its W/A/S/D/R bindings without it. Off: Hebrew etc. can be typed inside Windows programs. A runtime without the patch ignores the value. |
 | `vendorID` | absent | `D3DM_VENDOR_ID=0x....` | Advanced override; absent = 0x10DE while metalfx is on, D3DMetal's own (0x1002) otherwise. |
+| `screen`: `"<W>x<H>"` | absent (= the Mac's screen) | `WINEEMULATEDMODE=<W>x<H>` (src/patches/win32u-emulated-mode.patch), only on a runtime whose win32u.so names the variable (`Runtime.hasEmulatedMode`, `screenProblem`) | Since 2026-12-03. Programs see a screen of that size, the Mac's display keeps its mode, a full-screen window is stretched over the real screen. For a 16:9 Steam Link picture from an ultrawide monitor (docs/steam-link.md). The size is fixed by the first program of a wineserver's life: change it with nothing running. A size larger than the Mac's screen is ignored by win32u. |
+| `bigPicture` | on | off: `steam.exe -nobigpicture` (`Runtime.steam(in:)`, every Steam launch) | Since 2026-12-03. Steam keeps its desktop window when a Steam Link client connects; Big Picture is slow under Wine and Rosetta. Applies the next time Steam starts. |
 
 Shader cache: D3DMetal keeps `$(getconf DARWIN_USER_CACHE_DIR)d3dm/<exe name>/` (e.g.
 `SplitFiction.exe/`, 874 MB on this Mac), one folder per executable name, shared by all
@@ -974,6 +976,8 @@ cross bottle set <name> hud on|off
 cross bottle set <name> retina on|off
 cross bottle set <name> optionalt on|off           (since 2026-11-21)
 cross bottle set <name> latinlayout on|off         (since 2026-11-21)
+cross bottle set <name> screen <W>x<H>|off         (since 2026-12-03; off, default or mac = the Mac's screen)
+cross bottle set <name> bigpicture on|off          (since 2026-12-03; Steam only)
 cross bottle set <name> vendor <hex>|default       (0x10DE, 10de or decimal)
 cross cache clear <bottle> [<exe name>]            without an exe: list the cache folders with sizes,
                                                    marking the bottle's programs; with one: delete it
@@ -988,7 +992,7 @@ cross cache clear <bottle> [<exe name>]            without an exe: list the cach
   (`PerformanceBox` in BottleView.swift) with Sync (Automatic/ESync/MSync), DLSS via MetalFX
   ("Games that offer DLSS get MetalFX upscaling and frame generation"; disabled for
   wined3d), Advertise AVX, Ray tracing (Default/On/Off), FPS cap (empty = off), CPU cores
-  (since 2026-11-06), Fast x87 (32-bit) (since 2026-11-06), Metal HUD, Retina (High Resolution), Option key is Alt and English keyboard in games (since 2026-11-21), and the note that settings apply to
+  (since 2026-11-06), Fast x87 (32-bit) (since 2026-11-06), Metal HUD, Retina (High Resolution), Option key is Alt and English keyboard in games (since 2026-11-21), Screen (The Mac's, or the 16:9 sizes that fit this Mac's main screen as the bottle sees it: points, or pixels with Retina on; disabled on a runtime without the patch) and Steam Big Picture (disabled without Steam in the bottle) (since 2026-12-03), and the note that settings apply to
   programs started afterwards.
   Each change saves cross.json (`AppModel.setPerformance`); a metalfx/retina/optionAlt/latinLayout change, a switch
   to D3DMetal and a new bottle's finished wineboot run `applyPerformance` in the background.

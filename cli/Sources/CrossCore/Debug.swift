@@ -871,6 +871,9 @@ extension Bottle {
             ("retina", onOff(p.retina), "RetinaMode=\(p.retina ? "Y" : "N")"),
             ("optionalt", onOff(p.optionAlt), "LeftOptionIsAlt/RightOptionIsAlt=\(p.optionAlt ? "Y" : "N")"),
             ("latinlayout", onOff(p.latinLayout), "ASCIIKeyboardLayout=\(p.latinLayout ? "Y" : "N")"),
+            ("screen", p.screen?.text ?? "mac", screenText(p.screen, runtime: runtime)),
+            ("bigpicture", onOff(p.bigPicture), p.bigPicture ? "Steam switches to Big Picture when a Steam Link client connects"
+                                                             : "steam.exe \(Runtime.steamNoBigPictureFlag): Steam keeps its desktop window"),
         ]
         lines.append(("vendor", p.vendorID.map(PerformanceSettings.hex) ?? "default",
                       d3dmetal ? (vars(["D3DM_VENDOR_ID"]).isEmpty ? "D3DMetal's own (0x1002)" : vars(["D3DM_VENDOR_ID"])) : onlyD3DMetal))
@@ -886,6 +889,13 @@ extension Bottle {
             if let sidecar { return "ROSETTA_X87_PATH=\(sidecar.path): 32-bit programs start under x87sidecar" }
             return "no effect: " + (runtime?.x87SidecarProblem ?? "the runtime was not checked")
         }
+    }
+
+    /// The `screen` line's text: the screen programs see.
+    static func screenText(_ screen: ScreenSize?, runtime: Runtime?) -> String {
+        guard let screen else { return "programs see the Mac's screen (a size like 2560x1440: WINEEMULATEDMODE)" }
+        if let problem = runtime?.screenProblem { return "no effect: \(problem)" }
+        return "WINEEMULATEDMODE=\(screen.text): programs see a \(screen.text) screen, full-screen windows are stretched over the Mac's"
     }
 
     /// The `cpus` line's text: what programs see, against this Mac's core count.

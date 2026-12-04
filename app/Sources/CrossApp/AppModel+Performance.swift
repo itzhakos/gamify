@@ -45,6 +45,13 @@ extension AppModel {
         return Runtime(project: project, name: bottle.config.runtime).x87SidecarProblem
     }
 
+    /// Why the Screen setting does nothing on the bottle's runtime (its win32u lacks the patch;
+    /// the picker is then disabled), nil when it works.
+    func screenProblem(for bottle: Bottle) -> String? {
+        guard let project else { return "no project" }
+        return Runtime(project: project, name: bottle.config.runtime).screenProblem
+    }
+
     /// Why programs Steam starts in this bottle do not get their per-program variables (the
     /// runtime's kernelbase lacks the patch), nil when they do (GameFixes.swift).
     func exeEnvironmentProblem(for bottle: Bottle) -> String? {
