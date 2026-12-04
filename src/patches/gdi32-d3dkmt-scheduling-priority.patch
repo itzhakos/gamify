@@ -1,0 +1,64 @@
+gdi32-d3dkmt-scheduling-priority.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/gdi32), LGPL-2.1-or-later.
+Adds D3DKMTSetProcessSchedulingPriorityClass and D3DKMTGetProcessSchedulingPriorityClass to gdi32
+(success; the class read back is NORMAL). Wine 10.0 exports neither (win32u has only `@ stub`
+NtGdiDdDDI* entries). The Steam Client Service (SteamService.dll, 32-bit) imports the Set function
+by name; ntdll bound the missing import to a stub that raises, so the service died the first time
+Steam asked it to raise the GPU scheduling class, which it does whenever Remote Play or Game
+Recording tries a hardware video encoder (IClientInstallUtils::SetProcessSchedulingPriorityClass
+from SteamUI.dll's NVENC/AMF/QSV stages). Steam's video encoder thread then waited for the answer:
+the Steam Link client stayed on its loading spinner, streaming_log.txt stopped at "Trying to create
+an encoder ... [hardware_enabled=true]". With the export the hardware stages fail at once and Steam
+creates its libx264 encoder ("Created encoder X264"). Details: NOTES.md 2026-12-02, docs/steam-link.md.
+
+--- a/dlls/gdi32/gdi32.spec	2026-12-02 01:18:57
++++ b/dlls/gdi32/gdi32.spec	2026-12-02 01:36:40
+@@ -118,6 +118,7 @@
+ @ stdcall D3DKMTEnumAdapters(ptr) win32u.NtGdiDdDDIEnumAdapters
+ @ stdcall D3DKMTEnumAdapters2(ptr) win32u.NtGdiDdDDIEnumAdapters2
+ @ stdcall D3DKMTEscape(ptr) win32u.NtGdiDdDDIEscape
++@ stdcall D3DKMTGetProcessSchedulingPriorityClass(ptr ptr)
+ @ stdcall D3DKMTOpenAdapterFromDeviceName(ptr) win32u.NtGdiDdDDIOpenAdapterFromDeviceName
+ @ stdcall D3DKMTOpenAdapterFromGdiDisplayName(ptr)
+ @ stdcall D3DKMTOpenAdapterFromHdc(ptr) win32u.NtGdiDdDDIOpenAdapterFromHdc
+@@ -137,6 +138,7 @@
+ @ stdcall D3DKMTQueryResourceInfoFromNtHandle(ptr) win32u.NtGdiDdDDIQueryResourceInfoFromNtHandle
+ @ stdcall D3DKMTQueryStatistics(ptr) win32u.NtGdiDdDDIQueryStatistics
+ @ stdcall D3DKMTQueryVideoMemoryInfo(ptr) win32u.NtGdiDdDDIQueryVideoMemoryInfo
++@ stdcall D3DKMTSetProcessSchedulingPriorityClass(ptr long)
+ @ stdcall D3DKMTSetQueuedLimit(ptr) win32u.NtGdiDdDDISetQueuedLimit
+ @ stdcall D3DKMTSetVidPnSourceOwner(ptr) win32u.NtGdiDdDDISetVidPnSourceOwner
+ @ stdcall D3DKMTShareObjects(long ptr ptr long ptr) win32u.NtGdiDdDDIShareObjects
+--- a/dlls/gdi32/objects.c	2026-12-02 01:18:57
++++ b/dlls/gdi32/objects.c	2026-12-02 01:36:40
+@@ -898,6 +898,31 @@
+ }
+ 
+ /***********************************************************************
++ *           D3DKMTSetProcessSchedulingPriorityClass    (GDI32.@)
++ *
++ * Gamify: the Steam Client Service imports this by name and calls it when Remote Play or Game
++ * Recording tries a hardware video encoder. Without the export the import was bound to a stub
++ * that raises, the service died and Steam's video encoder thread waited for its answer forever.
++ * There is no GPU scheduling class to set on macOS: accept every class.
++ */
++NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityClass( HANDLE process, INT priority )
++{
++    FIXME( "process %p, priority %d: stub\n", process, priority );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           D3DKMTGetProcessSchedulingPriorityClass    (GDI32.@)
++ */
++NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityClass( HANDLE process, INT *priority )
++{
++    FIXME( "process %p, priority %p: stub\n", process, priority );
++    if (!priority) return STATUS_INVALID_PARAMETER;
++    *priority = 2; /* D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL */
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
+  *           SetObjectOwner    (GDI32.@)
+  */
+ void WINAPI SetObjectOwner( HGDIOBJ handle, HANDLE owner )

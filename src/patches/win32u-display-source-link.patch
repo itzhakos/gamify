@@ -1,0 +1,45 @@
+win32u-display-source-link.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/win32u), LGPL-2.1-or-later.
+A display source index that could never move to another display. win32u keeps one registry link per
+source index, Control\Video\{gpu guid}\0000, 0001, ... in the current hardware profile, pointing at
+Sources\<the driver's name for the display>, and \Device\Video<n> goes through it. When the link
+already exists write_source_to_registry opens it with REG_OPTION_OPEN_LINK and sets SymbolicLinkValue
+again; but reg_create_key passed no object attributes, and the server follows an existing link unless
+OBJ_OPENLINK is set (server/registry.c maps only REG_OPTION_CREATE_LINK to it). The caller got the
+link's target, wrote a stray SymbolicLinkValue value into the old source, and the link stayed where
+it was for as long as the wineserver ran.
+The Mac driver names a source after its CGDirectDisplayID. The IDs change when a Screen Sharing
+session swaps the physical display for a virtual one and back (seen: 0x12, 1512x949, then the LG as
+1 again): index 0 kept pointing at Sources\0012, a display that was gone, its MonitorID0 named a
+monitor key that no longer existed ("Failed to find monitor with path DISPLAY\Default_Monitor\
+0001&0000", "Failed to find primary source"), and every program in the bottle saw win32u's fallback:
+monitor "WinDisc" 1024x768 with no modes. A game then offered nothing above 1024x768 and Steam
+streamed a 1024x768 desktop, although the driver's enumeration (3440x1440, 234 modes) was right.
+reg_create_key now sets OBJ_OPENLINK for REG_OPTION_OPEN_LINK, on the last path element only.
+Test: src/dispmodes (dispmodes.exe [refresh | repair | break]): "break" points the links at a display
+that does not exist; "refresh" then stays on the fallback without the patch and comes back to the
+real display with it. "repair" deletes the links, which fixes a running bottle that has the old
+win32u. Details: NOTES.md 2026-12-02, docs/steam-link.md.
+
+--- a/dlls/win32u/font.c	2026-12-02 23:17:59
++++ b/dlls/win32u/font.c	2026-12-02 23:17:59
+@@ -523,7 +523,11 @@
+     attr.Length = sizeof(attr);
+     attr.RootDirectory = root;
+     attr.ObjectName = &nameW;
+-    attr.Attributes = 0;
++    /* REG_OPTION_OPEN_LINK alone does not open a link: the server follows an existing link unless
++     * the object attribute says otherwise, and the caller got the link's target. write_source_to_registry
++     * then set SymbolicLinkValue in the old display source instead of pointing the link at the new
++     * one, so a source index kept the display it first had for as long as the wineserver ran. */
++    attr.Attributes = (options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0;
+     attr.SecurityDescriptor = NULL;
+     attr.SecurityQualityOfService = NULL;
+ 
+@@ -544,6 +548,7 @@
+         {
+             unsigned int subkey_options = options;
+             if (i < len) subkey_options &= ~(REG_OPTION_CREATE_LINK | REG_OPTION_OPEN_LINK);
++            attr.Attributes = (subkey_options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0;
+             nameW.Buffer = (WCHAR *)name + pos;
+             nameW.Length = (i - pos) * sizeof(WCHAR);
+             status = NtCreateKey( &ret, MAXIMUM_ALLOWED, &attr, 0, NULL, subkey_options, disposition );

@@ -1,0 +1,813 @@
+winemac-screen-read.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/winemac.drv), LGPL-2.1-or-later.
+A GDI read of the screen for the Mac driver. BitBlt from GetDC(NULL), from the desktop window's DC or
+from the DC of another process's window failed and left black: such a DC has no window surface, so
+the read fell through to the Mac driver's DC functions, which had no pGetImage; the X11 driver reads
+the root window there. Steam's desktop capture for Remote Play (and Game Recording) is that BitBlt,
+so a Steam Link client saw a black picture until a game with the overlay's own capture was running.
+The pixels of a window live in the process that owns it, and asking the WindowServer for the windows
+of other processes (CGWindowList, ScreenCaptureKit) needs the Screen Recording permission, which for
+ad hoc signed per-program bundles would be asked for again after every update. So the driver shares
+what it already has: a window surface keeps its pixels in a POSIX shared memory object
+(/wss-<prefix>-<hwnd>-<owner pid>, mode 0600) behind a one-page header that says where on the virtual
+screen the first pixel is (set when the surface is made and in WindowPosChanged) and how the window
+is layered (per-pixel alpha, constant alpha, colour key, updated at every flush). macdrv_GetImage
+composes the rectangle that was asked for from the visible, not minimized top-level windows of the
+desktop, bottom to top (NtUserBuildHwndList is in Z order), mapping each object read-only and keeping
+it only while its window is in the picture. What comes out is what Wine draws through GDI: no Mac
+desktop, no windows of other apps, and a Metal or OpenGL view (a D3DMetal game) is its window's
+background colour.
+Names: one object per window, replaced under the same name when the window gets a new surface; the
+old surface is often destroyed after the new one exists, so only the window's current surface
+unlinks the name. A process unlinks its names when it exits (atexit); for one that is killed, a
+directory object (/wssd-<prefix>) lists the names with the unix pid of their owner and every new
+surface unlinks those of dead owners. If the object cannot be made the surface falls back to the
+private memory it had before.
+Emulated modes (win32u's EmulateModeset, win32u-emulated-mode.patch): the rectangle a program asks for
+is in the bottle's coordinates, surfaces and their origins are in the real screen's. win32u places a
+window scaled around the centre of the screen keeping the aspect and stretches a full-screen window
+over the whole real screen; the read goes the same way back per window, with nearest-neighbour
+sampling where the sizes differ (one monitor only). Under such a mode win32u's own scaling surface
+sits in front of the driver's and the constant alpha and colour key of a layered window do not reach
+it, so the reader asks the window for them.
+Test: src/deskshot (deskshot.exe [out.bmp] | bench | selftest: window shown, moved, resized, half
+transparent, destroyed; it passes natively and under emulated 2560x1440 and 1920x1080), src/wclick.
+Details: NOTES.md 2026-12-02, docs/steam-link.md.
+
+--- a/dlls/winemac.drv/gdi.c	2026-12-02 22:51:05
++++ b/dlls/winemac.drv/gdi.c	2026-12-03 00:00:27
+@@ -255,12 +255,70 @@
+ }
+ 
+ 
++static void free_screen_bits(struct gdi_image_bits *bits)
++{
++    free(bits->ptr);
++}
++
++/***********************************************************************
++ *              GetImage (MACDRV.@)
++ *
++ * Reached only for a display DC that has no window surface above this driver: the screen DC, the DC
++ * of another process's window. What is on the screen there is composed from the windows' shared
++ * surfaces (surface.c); before, such a read failed and BitBlt from the screen left black.
++ */
++static DWORD macdrv_GetImage(PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits, struct bitblt_coords *src)
++{
++    int x, y, width, height, stride;
++    POINT org = {0, 0};
++    RECT rect;
++    void *data;
++
++    info->bmiHeader.biSize          = sizeof(info->bmiHeader);
++    info->bmiHeader.biPlanes        = 1;
++    info->bmiHeader.biBitCount      = 32;
++    info->bmiHeader.biCompression   = BI_RGB;
++    info->bmiHeader.biXPelsPerMeter = 0;
++    info->bmiHeader.biYPelsPerMeter = 0;
++    info->bmiHeader.biClrUsed       = 0;
++    info->bmiHeader.biClrImportant  = 0;
++
++    if (!bits) return ERROR_SUCCESS;  /* just querying the color information */
++
++    x = src->visrect.left;
++    y = src->visrect.top;
++    width = src->visrect.right - x;
++    height = src->visrect.bottom - y;
++    if (width <= 0 || height <= 0) return ERROR_INVALID_PARAMETER;
++    stride = width * 4;
++    if (!(data = calloc(height, stride))) return ERROR_OUTOFMEMORY;
++
++    NtGdiGetDCPoint(dev->hdc, NtGdiGetDCOrg, &org);
++    SetRect(&rect, org.x + x, org.y + y, org.x + x + width, org.y + y + height);
++    macdrv_read_screen(&rect, data, stride);
++
++    /* make the source rectangle relative to the returned bits */
++    src->x -= x;
++    src->y -= y;
++    OffsetRect(&src->visrect, -x, -y);
++
++    info->bmiHeader.biWidth     = width;
++    info->bmiHeader.biHeight    = -height;
++    info->bmiHeader.biSizeImage = height * stride;
++    bits->ptr     = data;
++    bits->is_copy = TRUE;
++    bits->free    = free_screen_bits;
++    return ERROR_SUCCESS;
++}
++
++
+ static const struct user_driver_funcs macdrv_funcs =
+ {
+     .dc_funcs.pCreateCompatibleDC = macdrv_CreateCompatibleDC,
+     .dc_funcs.pCreateDC = macdrv_CreateDC,
+     .dc_funcs.pDeleteDC = macdrv_DeleteDC,
+     .dc_funcs.pGetDeviceCaps = macdrv_GetDeviceCaps,
++    .dc_funcs.pGetImage = macdrv_GetImage,
+     .dc_funcs.pGetDeviceGammaRamp = macdrv_GetDeviceGammaRamp,
+     .dc_funcs.pSetDeviceGammaRamp = macdrv_SetDeviceGammaRamp,
+     .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
+--- a/dlls/winemac.drv/macdrv.h	2026-12-02 22:51:05
++++ b/dlls/winemac.drv/macdrv.h	2026-12-03 00:00:27
+@@ -162,6 +162,8 @@
+ extern BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects);
+ extern BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask);
+ extern BOOL macdrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface);
++extern void macdrv_surface_set_origin(struct window_surface *window_surface, int x, int y);
++extern void macdrv_read_screen(const RECT *rect, void *dst, int dst_stride);
+ extern void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags, BOOL fullscreen,
+                                     const struct window_rects *new_rects, struct window_surface *surface);
+ extern void macdrv_DestroyCursorIcon(HCURSOR cursor);
+--- a/dlls/winemac.drv/surface.c	2026-12-02 22:51:05
++++ b/dlls/winemac.drv/surface.c	2026-12-03 00:00:27
+@@ -26,6 +26,12 @@
+ 
+ #include "config.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++
+ #include "macdrv.h"
+ #include "winuser.h"
+ 
+@@ -43,15 +49,312 @@
+ }
+ 
+ 
++/* Shared window surfaces. A GDI read of the screen (BitBlt from GetDC(NULL), which Steam's desktop
++ * capture for Remote Play does) had nothing to read from: the pixels of a window live in the process
++ * that owns it and the Mac driver has no screen behind a display DC. Asking the WindowServer for
++ * other processes' windows needs the Screen Recording permission, per ad hoc signed program bundle.
++ * So every window surface keeps its pixels in a POSIX shared memory object named after the prefix,
++ * the window and its owner, behind a one-page header that says where on the virtual screen the first
++ * pixel is; a screen read composes the visible top-level windows of the desktop, bottom to top, from
++ * those objects (macdrv_read_screen, used by macdrv_GetImage for DCs without a surface). It shows
++ * what Wine draws through GDI: no Mac desktop, no other apps, and a Metal/OpenGL view stays in its
++ * window's background colour.
++ * Names outlive a process that dies without destroying its surfaces, so a small directory object
++ * lists them with their owner: each new surface unlinks those of dead owners. */
++#define SHARED_MAGIC        0x31737377  /* "wss1" */
++#define SHARED_HEADER_SIZE  4096
++#define SHARED_DIR_ENTRIES  1024
++#define SHARED_READERS      64
++
++struct shared_surface_header
++{
++    volatile unsigned int magic;      /* SHARED_MAGIC while the surface lives */
++    int                   width, height, stride;
++    volatile int          origin_valid;
++    volatile int          origin_x, origin_y;  /* virtual screen position of the first pixel */
++    volatile unsigned int alpha_mask; /* per-pixel alpha, premultiplied, if not 0 */
++    volatile unsigned int alpha_bits; /* constant alpha, -1 if none */
++    volatile unsigned int color_key;  /* CLR_INVALID if none */
++};
++
++struct shared_dir
++{
++    struct
++    {
++        volatile int pid;             /* unix pid of the owner, 0 = free */
++        unsigned int hwnd, owner;     /* the two numbers in the object's name */
++    } entries[SHARED_DIR_ENTRIES];
++};
++
++struct shared_mapping
++{
++    void  *map;
++    size_t size;
++};
++
+ struct macdrv_window_surface
+ {
+     struct window_surface   header;
+     macdrv_window           window;
+     CGDataProviderRef       provider;
++    struct shared_surface_header *shared;
++    unsigned int            shared_hwnd, shared_owner;
+ };
+ 
+ static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
+ 
++static struct shared_dir *shared_dir_map;
++static pthread_once_t shared_dir_once = PTHREAD_ONCE_INIT;
++
++/* The object of a window is replaced under the same name when the window gets a new surface (a
++ * resize), and the old surface is often destroyed after the new one exists: only the surface that
++ * is the window's current one may unlink the name. */
++static struct { unsigned int hwnd, owner; struct shared_surface_header *hdr; } shared_current[256];
++static pthread_mutex_t shared_current_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static void shared_name(char name[32], unsigned int hwnd, unsigned int owner);
++static void shared_dir_remove(unsigned int hwnd, unsigned int owner);
++
++/* a process that exits rarely destroys its windows first: take its names away here (one that is
++ * killed leaves them to shared_dir_collect) */
++static void shared_exit(void)
++{
++    char name[32];
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(shared_current); i++)
++    {
++        if (!shared_current[i].hdr) continue;
++        shared_current[i].hdr->magic = 0;
++        shared_name(name, shared_current[i].hwnd, shared_current[i].owner);
++        shm_unlink(name);
++        shared_dir_remove(shared_current[i].hwnd, shared_current[i].owner);
++    }
++}
++
++static void shared_current_set(unsigned int hwnd, unsigned int owner, struct shared_surface_header *hdr)
++{
++    static BOOL registered;
++    int i, free_slot = -1;
++
++    pthread_mutex_lock(&shared_current_mutex);
++    if (!registered)
++    {
++        registered = TRUE;
++        atexit(shared_exit);
++    }
++    for (i = 0; i < ARRAY_SIZE(shared_current); i++)
++    {
++        if (shared_current[i].hdr && shared_current[i].hwnd == hwnd) break;
++        if (!shared_current[i].hdr && free_slot < 0) free_slot = i;
++    }
++    if (i == ARRAY_SIZE(shared_current)) i = free_slot;
++    if (i >= 0)
++    {
++        shared_current[i].hwnd = hwnd;
++        shared_current[i].owner = owner;
++        shared_current[i].hdr = hdr;
++    }
++    pthread_mutex_unlock(&shared_current_mutex);
++}
++
++/* TRUE if hdr was the window's current surface (or the table had no room to say otherwise) */
++static BOOL shared_current_clear(unsigned int hwnd, struct shared_surface_header *hdr)
++{
++    BOOL ret = TRUE;
++    int i;
++
++    pthread_mutex_lock(&shared_current_mutex);
++    for (i = 0; i < ARRAY_SIZE(shared_current); i++)
++    {
++        if (!shared_current[i].hdr || shared_current[i].hwnd != hwnd) continue;
++        if (shared_current[i].hdr == hdr) shared_current[i].hdr = NULL;
++        else ret = FALSE;
++        break;
++    }
++    pthread_mutex_unlock(&shared_current_mutex);
++    return ret;
++}
++
++static unsigned int shared_prefix_id(void)
++{
++    static unsigned int id;
++    static int done;
++
++    if (!done)
++    {
++        const char *prefix = getenv("WINEPREFIX");
++        struct stat st;
++
++        if (prefix && !stat(prefix, &st))
++            id = ((unsigned int)st.st_dev * 0x9e3779b1u) ^ (unsigned int)st.st_ino ^ (unsigned int)((UINT64)st.st_ino >> 32);
++        id &= 0xffffff;
++        done = 1;
++    }
++    return id;
++}
++
++/* PSHMNAMLEN is 31 */
++static void shared_name(char name[32], unsigned int hwnd, unsigned int owner)
++{
++    snprintf(name, 32, "/wss-%06x-%x-%x", shared_prefix_id(), hwnd, owner);
++}
++
++static void shared_dir_init(void)
++{
++    struct shared_dir *dir;
++    struct stat st;
++    char name[32];
++    int fd;
++
++    snprintf(name, sizeof(name), "/wssd-%06x", shared_prefix_id());
++    if ((fd = shm_open(name, O_RDWR | O_CREAT, 0600)) < 0) return;
++    /* a new object is all zeroes, an empty directory; macOS sizes a shm object only once */
++    if (!fstat(fd, &st) && st.st_size < sizeof(*dir)) ftruncate(fd, sizeof(*dir));
++    if (!fstat(fd, &st) && st.st_size >= sizeof(*dir))
++    {
++        dir = mmap(NULL, sizeof(*dir), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (dir != MAP_FAILED) shared_dir_map = dir;
++    }
++    close(fd);
++}
++
++/* forget this name, and unlink what dead processes left behind */
++static void shared_dir_collect(unsigned int hwnd, unsigned int owner)
++{
++    struct shared_dir *dir;
++    char name[32];
++    int i, pid;
++
++    pthread_once(&shared_dir_once, shared_dir_init);
++    if (!(dir = shared_dir_map)) return;
++
++    for (i = 0; i < SHARED_DIR_ENTRIES; i++)
++    {
++        if (!(pid = dir->entries[i].pid)) continue;
++        if (dir->entries[i].hwnd == hwnd && dir->entries[i].owner == owner)
++        {
++            if (pid != getpid()) __sync_bool_compare_and_swap(&dir->entries[i].pid, pid, 0);
++        }
++        else if (pid > 0 && kill(pid, 0) == -1 && errno == ESRCH)
++        {
++            shared_name(name, dir->entries[i].hwnd, dir->entries[i].owner);
++            if (__sync_bool_compare_and_swap(&dir->entries[i].pid, pid, 0)) shm_unlink(name);
++        }
++    }
++}
++
++static void shared_dir_add(unsigned int hwnd, unsigned int owner)
++{
++    struct shared_dir *dir = shared_dir_map;
++    int i;
++
++    if (!dir) return;
++    for (i = 0; i < SHARED_DIR_ENTRIES; i++)
++        if (dir->entries[i].pid == getpid() && dir->entries[i].hwnd == hwnd && dir->entries[i].owner == owner) return;
++    for (i = 0; i < SHARED_DIR_ENTRIES; i++)
++    {
++        if (dir->entries[i].pid || !__sync_bool_compare_and_swap(&dir->entries[i].pid, 0, -1)) continue;
++        dir->entries[i].hwnd = hwnd;
++        dir->entries[i].owner = owner;
++        dir->entries[i].pid = getpid();
++        return;
++    }
++}
++
++static void shared_dir_remove(unsigned int hwnd, unsigned int owner)
++{
++    struct shared_dir *dir = shared_dir_map;
++    int i, pid = getpid();
++
++    if (!dir) return;
++    for (i = 0; i < SHARED_DIR_ENTRIES; i++)
++        if (dir->entries[i].pid == pid && dir->entries[i].hwnd == hwnd && dir->entries[i].owner == owner)
++            dir->entries[i].pid = 0;
++}
++
++static void shared_provider_release(void *info, const void *data, size_t size)
++{
++    struct shared_mapping *mapping = info;
++
++    munmap(mapping->map, mapping->size);
++    free(mapping);
++}
++
++/* the surface's pixels in a shared memory object other processes of the prefix can read */
++static CGDataProviderRef shared_provider_create(struct macdrv_window_surface *ids, HWND hwnd, const BITMAPINFO *info,
++                                                void **bits, struct shared_surface_header **header)
++{
++    size_t size = info->bmiHeader.biSizeImage, total = (SHARED_HEADER_SIZE + size + 4095) & ~(size_t)4095;
++    unsigned int id = LOWORD(HandleToULong(hwnd)), owner = GetCurrentProcessId();
++    struct shared_surface_header *hdr;
++    struct shared_mapping *mapping;
++    CGDataProviderRef provider;
++    char name[32];
++    void *map;
++    int fd;
++
++    if (!size || !(mapping = malloc(sizeof(*mapping)))) return NULL;
++
++    shared_dir_collect(id, owner);
++    shared_name(name, id, owner);
++    shm_unlink(name);
++    if ((fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600)) < 0)
++    {
++        free(mapping);
++        return NULL;
++    }
++    map = ftruncate(fd, total) ? MAP_FAILED : mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (map == MAP_FAILED)
++    {
++        shm_unlink(name);
++        free(mapping);
++        return NULL;
++    }
++
++    mapping->map = map;
++    mapping->size = total;
++    if (!(provider = CGDataProviderCreateWithData(mapping, (char *)map + SHARED_HEADER_SIZE, size, shared_provider_release)))
++    {
++        munmap(map, total);
++        shm_unlink(name);
++        free(mapping);
++        return NULL;
++    }
++
++    hdr = map;
++    hdr->width = info->bmiHeader.biWidth;
++    hdr->height = abs(info->bmiHeader.biHeight);
++    hdr->stride = size / abs(info->bmiHeader.biHeight);
++    hdr->alpha_bits = -1;
++    hdr->color_key = CLR_INVALID;
++    hdr->magic = SHARED_MAGIC;
++    shared_current_set(id, owner, hdr);
++    shared_dir_add(id, owner);
++
++    ids->shared_hwnd = id;
++    ids->shared_owner = owner;
++    *header = hdr;
++    *bits = (char *)map + SHARED_HEADER_SIZE;
++    return provider;
++}
++
++static void shared_surface_destroy(struct macdrv_window_surface *surface)
++{
++    char name[32];
++
++    if (!surface->shared) return;
++    surface->shared->magic = 0;  /* readers drop their mapping */
++    if (shared_current_clear(surface->shared_hwnd, surface->shared))
++    {
++        shared_name(name, surface->shared_hwnd, surface->shared_owner);
++        shm_unlink(name);
++        shared_dir_remove(surface->shared_hwnd, surface->shared_owner);
++    }
++    surface->shared = NULL;
++}
++
+ static CGDataProviderRef data_provider_create(size_t size, void **bits)
+ {
+     CGDataProviderRef provider;
+@@ -86,6 +389,13 @@
+     CGColorSpaceRef colorspace;
+     CGImageRef image;
+ 
++    if (surface->shared)
++    {
++        surface->shared->alpha_mask = window_surface->alpha_mask;
++        surface->shared->alpha_bits = window_surface->alpha_bits;
++        surface->shared->color_key = window_surface->color_key;
++    }
++
+     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+     image = CGImageCreate(color_info->bmiHeader.biWidth, abs(color_info->bmiHeader.biHeight), 8, 32,
+                           color_info->bmiHeader.biSizeImage / abs(color_info->bmiHeader.biHeight), colorspace,
+@@ -131,6 +441,7 @@
+     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
+ 
+     TRACE("freeing %p\n", surface);
++    shared_surface_destroy(surface);
+     CGDataProviderRelease(surface->provider);
+ }
+ 
+@@ -159,6 +470,8 @@
+     char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
+     BITMAPINFO *info = (BITMAPINFO *)buffer;
+     struct window_surface *window_surface;
++    struct macdrv_window_surface shared_ids = {{0}};
++    struct shared_surface_header *shared = NULL;
+     CGDataProviderRef provider;
+     HBITMAP bitmap = 0;
+     UINT status;
+@@ -173,7 +486,8 @@
+     info->bmiHeader.biSizeImage   = get_dib_image_size(info);
+     info->bmiHeader.biCompression = BI_RGB;
+ 
+-    if (!(provider = data_provider_create(info->bmiHeader.biSizeImage, &bits))) return NULL;
++    if (!(provider = shared_provider_create(&shared_ids, hwnd, info, &bits, &shared)) &&
++        !(provider = data_provider_create(info->bmiHeader.biSizeImage, &bits))) return NULL;
+     window_background = macdrv_window_background_color();
+     memset_pattern4(bits, &window_background, info->bmiHeader.biSizeImage);
+ 
+@@ -195,6 +509,8 @@
+     if (!(window_surface = window_surface_create(sizeof(*surface), &macdrv_surface_funcs, hwnd, rect, info, bitmap)))
+     {
+         if (bitmap) NtGdiDeleteObjectApp(bitmap);
++        shared_ids.shared = shared;
++        shared_surface_destroy(&shared_ids);
+         CGDataProviderRelease(provider);
+     }
+     else
+@@ -202,6 +518,9 @@
+         surface = get_mac_surface(window_surface);
+         surface->window = window;
+         surface->provider = provider;
++        surface->shared = shared;
++        surface->shared_hwnd = shared_ids.shared_hwnd;
++        surface->shared_owner = shared_ids.shared_owner;
+     }
+ 
+     return window_surface;
+@@ -209,6 +528,281 @@
+ 
+ 
+ /***********************************************************************
++ *              macdrv_surface_set_origin
++ *
++ * Where the surface's first pixel is on the virtual screen, for the readers of the shared copy.
++ */
++void macdrv_surface_set_origin(struct window_surface *window_surface, int x, int y)
++{
++    struct macdrv_window_surface *surface = get_mac_surface(window_surface);
++
++    if (!surface || !surface->shared) return;
++    surface->shared->origin_x = x;
++    surface->shared->origin_y = y;
++    surface->shared->origin_valid = 1;
++}
++
++
++struct shared_reader
++{
++    unsigned int hwnd, owner;
++    struct shared_surface_header *hdr;
++    size_t size;
++    BOOL used;
++};
++
++static struct shared_reader shared_readers[SHARED_READERS];
++static pthread_mutex_t shared_reader_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static void shared_reader_close(struct shared_reader *reader)
++{
++    if (reader->hdr) munmap(reader->hdr, reader->size);
++    memset(reader, 0, sizeof(*reader));
++}
++
++/* with shared_reader_mutex held: the mapped surface of a window, NULL if it has none to read */
++static struct shared_surface_header *shared_reader_get(unsigned int hwnd, unsigned int owner)
++{
++    struct shared_reader *reader = NULL, *free_reader = NULL;
++    struct shared_surface_header *hdr;
++    struct stat st;
++    char name[32];
++    int i, fd;
++
++    for (i = 0; i < SHARED_READERS; i++)
++    {
++        if (!shared_readers[i].hdr)
++        {
++            if (!free_reader) free_reader = &shared_readers[i];
++        }
++        else if (shared_readers[i].hwnd == hwnd && shared_readers[i].owner == owner)
++            reader = &shared_readers[i];
++    }
++
++    if (reader)
++    {
++        if (reader->hdr->magic == SHARED_MAGIC)
++        {
++            reader->used = TRUE;
++            return reader->hdr;
++        }
++        shared_reader_close(reader);  /* destroyed, perhaps replaced by one of another size */
++        free_reader = reader;
++    }
++    if (!free_reader) return NULL;
++
++    shared_name(name, hwnd, owner);
++    if ((fd = shm_open(name, O_RDONLY, 0)) < 0) return NULL;
++    hdr = fstat(fd, &st) || st.st_size < SHARED_HEADER_SIZE ? MAP_FAILED :
++          mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
++    close(fd);
++    if (hdr == MAP_FAILED) return NULL;
++
++    if (hdr->magic != SHARED_MAGIC || hdr->width <= 0 || hdr->height <= 0 || hdr->stride < hdr->width * 4 ||
++        (UINT64)hdr->stride * hdr->height > st.st_size - SHARED_HEADER_SIZE)
++    {
++        munmap(hdr, st.st_size);
++        return NULL;
++    }
++    free_reader->hwnd = hwnd;
++    free_reader->owner = owner;
++    free_reader->hdr = hdr;
++    free_reader->size = st.st_size;
++    free_reader->used = TRUE;
++    return hdr;
++}
++
++/* alpha_bits and key as win32u keeps them: the constant alpha in the top byte (-1: none), the colour
++ * key as a pixel value (CLR_INVALID: none) */
++static void shared_blend(DWORD *dst, const DWORD *src, int count, unsigned int alpha_mask,
++                         unsigned int alpha_bits, unsigned int key)
++{
++    int i;
++
++    if (alpha_mask)  /* premultiplied */
++    {
++        for (i = 0; i < count; i++)
++        {
++            DWORD s = src[i], d = dst[i], a = 255 - (s >> 24);
++            if (!a) dst[i] = s;
++            else if (a != 255 || (s & 0xffffff))
++                dst[i] = 0xff000000 |
++                         (min(255, ((s >> 16) & 0xff) + ((d >> 16) & 0xff) * a / 255) << 16) |
++                         (min(255, ((s >> 8) & 0xff) + ((d >> 8) & 0xff) * a / 255) << 8) |
++                         min(255, (s & 0xff) + (d & 0xff) * a / 255);
++        }
++    }
++    else if (alpha_bits != -1 || key != CLR_INVALID)
++    {
++        DWORD a = alpha_bits != -1 ? alpha_bits >> 24 : 255;
++
++        for (i = 0; i < count; i++)
++        {
++            DWORD s = src[i], d = dst[i];
++            if (key != CLR_INVALID && (s & 0xffffff) == (key & 0xffffff)) continue;
++            if (a == 255) dst[i] = s | 0xff000000;
++            else dst[i] = 0xff000000 |
++                          ((((s >> 16) & 0xff) * a + ((d >> 16) & 0xff) * (255 - a)) / 255 << 16) |
++                          ((((s >> 8) & 0xff) * a + ((d >> 8) & 0xff) * (255 - a)) / 255 << 8) |
++                          (((s & 0xff) * a + (d & 0xff) * (255 - a)) / 255);
++        }
++    }
++    else memcpy(dst, src, count * sizeof(*dst));
++}
++
++
++/***********************************************************************
++ *              macdrv_read_screen
++ *
++ * Compose a rectangle of the virtual screen (32-bit, top-down, zeroed by the caller) from the
++ * shared surfaces of the desktop's visible top-level windows.
++ *
++ * The rectangle is in the coordinates programs see. Surfaces and their origins are in the real
++ * screen's: the same thing, unless the display mode is emulated (win32u's EmulateModeset: a
++ * 2560x1440 "monitor" on a 3440x1440 screen). Then win32u puts a window at its place scaled around
++ * the centre of the screen, keeping the aspect, and stretches a full-screen window over the whole
++ * real screen; reading goes the same way back, with nearest-neighbour sampling where the sizes
++ * differ. One monitor only: with several, each has its own mapping, which is not looked up here.
++ */
++void macdrv_read_screen(const RECT *rect, void *dst, int dst_stride)
++{
++    const RECT virt = NtUserGetVirtualScreenRect(MDT_DEFAULT), raw = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
++    const int virt_w = virt.right - virt.left, virt_h = virt.bottom - virt.top;
++    const int raw_w = raw.right - raw.left, raw_h = raw.bottom - raw.top;
++    const BOOL emulated = !EqualRect(&virt, &raw) && virt_w > 0 && virt_h > 0 && raw_w > 0 && raw_h > 0;
++    HWND stack_list[128], *list = stack_list;
++    ULONG count = ARRAY_SIZE(stack_list), size = 0;
++    DWORD *row = NULL;
++    INT64 num = 1, den = 1;  /* real pixels per program pixel for a window that is not full screen */
++    NTSTATUS status;
++    int i, x, y;
++
++    while ((status = NtUserBuildHwndList(0, 0, FALSE, FALSE, 0, count, list, &size)) == STATUS_BUFFER_TOO_SMALL)
++    {
++        if (list != stack_list) free(list);
++        count = size;
++        if (!(list = malloc(count * sizeof(*list)))) return;
++    }
++    if (status)
++    {
++        if (list != stack_list) free(list);
++        return;
++    }
++
++    if (emulated)
++    {
++        if ((INT64)raw_w * virt_h <= (INT64)raw_h * virt_w) { num = raw_w; den = virt_w; }
++        else { num = raw_h; den = virt_h; }
++        if (!(row = malloc((rect->right - rect->left) * sizeof(*row))))
++        {
++            if (list != stack_list) free(list);
++            return;
++        }
++    }
++
++    pthread_mutex_lock(&shared_reader_mutex);
++    for (i = 0; i < SHARED_READERS; i++) shared_readers[i].used = FALSE;
++
++    for (i = (int)size - 1; i >= 0; i--)  /* the list is in Z order, topmost first */
++    {
++        struct shared_surface_header *hdr;
++        unsigned int alpha_mask, alpha_bits, key;
++        const char *bits;
++        DWORD style, pid = 0;
++        RECT src, place, clip;
++        INT64 src_w, src_h, place_w, place_h;
++
++        if (!list[i] || list[i] == HWND_BOTTOM) continue;
++        style = NtUserGetWindowLongW(list[i], GWL_STYLE);
++        if (!(style & WS_VISIBLE) || (style & WS_MINIMIZE)) continue;
++        if (!NtUserGetWindowThread(list[i], &pid) || !pid) continue;
++        if (!(hdr = shared_reader_get(LOWORD(HandleToULong(list[i])), pid)) || !hdr->origin_valid) continue;
++
++        /* src: the part of the surface that is read, in real screen coordinates;
++         * place: where programs see that part */
++        SetRect(&src, hdr->origin_x, hdr->origin_y, hdr->origin_x + hdr->width, hdr->origin_y + hdr->height);
++        place = src;
++        if (emulated)
++        {
++            if (src.left <= raw.left && src.top <= raw.top && src.right >= raw.right && src.bottom >= raw.bottom)
++            {
++                src = raw;  /* full screen: stretched over the real screen whatever the aspect */
++                place = virt;
++            }
++            else
++            {
++                /* scaled around the centre of the screen (win32u map_monitor_rect) */
++                place.left = virt.left + (int)((((INT64)src.left * 2 - raw.left * 2 - raw_w) * den / num + virt_w) / 2);
++                place.top = virt.top + (int)((((INT64)src.top * 2 - raw.top * 2 - raw_h) * den / num + virt_h) / 2);
++                place.right = place.left + (int)((INT64)hdr->width * den / num);
++                place.bottom = place.top + (int)((INT64)hdr->height * den / num);
++            }
++        }
++        src_w = src.right - src.left; src_h = src.bottom - src.top;
++        place_w = place.right - place.left; place_h = place.bottom - place.top;
++        if (src_w <= 0 || src_h <= 0 || place_w <= 0 || place_h <= 0) continue;
++
++        clip.left = max(place.left, rect->left);
++        clip.top = max(place.top, rect->top);
++        clip.right = min(place.right, rect->right);
++        clip.bottom = min(place.bottom, rect->bottom);
++        if (clip.left >= clip.right || clip.top >= clip.bottom) continue;
++
++        /* How the window is layered. The surface knows, but under an emulated mode win32u puts
++         * its own scaling surface in front of the driver's and the constant alpha and the colour
++         * key stop there: ask the window. */
++        alpha_mask = hdr->alpha_mask;
++        alpha_bits = hdr->alpha_bits;
++        key = hdr->color_key;
++        if (!alpha_mask && (NtUserGetWindowLongW(list[i], GWL_EXSTYLE) & WS_EX_LAYERED))
++        {
++            COLORREF layer_key = 0;
++            DWORD layer_flags = 0;
++            BYTE layer_alpha = 255;
++
++            if (NtUserGetLayeredWindowAttributes(list[i], &layer_key, &layer_alpha, &layer_flags))
++            {
++                alpha_bits = (layer_flags & LWA_ALPHA) ? (unsigned int)layer_alpha << 24 : -1;
++                key = (layer_flags & LWA_COLORKEY) ?
++                      (GetRValue(layer_key) << 16) | (GetGValue(layer_key) << 8) | GetBValue(layer_key) : CLR_INVALID;
++            }
++        }
++
++        bits = (const char *)hdr + SHARED_HEADER_SIZE;
++        for (y = clip.top; y < clip.bottom; y++)
++        {
++            DWORD *out = (DWORD *)((char *)dst + (size_t)(y - rect->top) * dst_stride) + (clip.left - rect->left);
++            int sy = src.top + (int)((INT64)(y - place.top) * src_h / place_h) - hdr->origin_y;
++            const DWORD *in;
++
++            if (sy < 0 || sy >= hdr->height) continue;
++            in = (const DWORD *)(bits + (size_t)sy * hdr->stride);
++            if (src_w == place_w)
++                shared_blend(out, in + (src.left - hdr->origin_x) + (clip.left - place.left), clip.right - clip.left,
++                             alpha_mask, alpha_bits, key);
++            else
++            {
++                for (x = clip.left; x < clip.right; x++)
++                {
++                    int sx = src.left + (int)((INT64)(x - place.left) * src_w / place_w) - hdr->origin_x;
++                    row[x - clip.left] = (sx >= 0 && sx < hdr->width) ? in[sx] : 0;
++                }
++                shared_blend(out, row, clip.right - clip.left, alpha_mask, alpha_bits, key);
++            }
++        }
++    }
++
++    /* do not keep the surfaces of windows that are gone or hidden alive */
++    for (i = 0; i < SHARED_READERS; i++)
++        if (shared_readers[i].hdr && !shared_readers[i].used) shared_reader_close(&shared_readers[i]);
++    pthread_mutex_unlock(&shared_reader_mutex);
++
++    free(row);
++    if (list != stack_list) free(list);
++}
++
++
++/***********************************************************************
+  *              CreateWindowSurface   (MACDRV.@)
+  */
+ BOOL macdrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface)
+@@ -229,6 +823,9 @@
+     }
+ 
+     *surface = create_surface(hwnd, data->cocoa_window, surface_rect);
++    if (*surface)
++        macdrv_surface_set_origin(*surface, data->rects.visible.left + surface_rect->left,
++                                  data->rects.visible.top + surface_rect->top);
+ 
+     release_win_data(data);
+     return TRUE;
+--- a/dlls/winemac.drv/window.c	2026-12-02 22:51:05
++++ b/dlls/winemac.drv/window.c	2026-12-03 00:00:27
+@@ -1873,6 +1873,11 @@
+     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
+           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
+ 
++    /* tell the readers of the shared surface (macdrv_read_screen) where the window is now */
++    if (surface && surface->hwnd == hwnd)
++        macdrv_surface_set_origin(surface, new_rects->visible.left + surface->rect.left,
++                                  new_rects->visible.top + surface->rect.top);
++
+     sync_gl_view(data, &old_rects);
+ 
+     if (!data->cocoa_window && !data->cocoa_view) goto done;

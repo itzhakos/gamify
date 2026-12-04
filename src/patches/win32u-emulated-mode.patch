@@ -1,0 +1,132 @@
+win32u-emulated-mode.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/win32u), LGPL-2.1-or-later.
+A bottle that looks like a 16:9 screen on a monitor of another shape (Gamify's "Screen" setting,
+`screen` in cross.json). Wine 10 can emulate display modes in win32u (HKCU\Software\Wine\X11 Driver,
+EmulateModeset = Y, read for every driver): a source then offers win32u's own list of sizes up to
+the physical one, ChangeDisplaySettings succeeds without the driver and programs see the size they
+asked for while the real display keeps its mode. Three things were missing to use it for streaming
+from a 3440x1440 monitor, whose 16:9 modes stop at 1920x1080:
+- a mode to start in. EmulatedMode = "2560x1440" (same key) is the size the primary display has from
+  the first enumeration of a wineserver's life, and what a program gets back when it restores the
+  registry settings; every program, Steam's desktop capture and a borderless game included, then sees
+  a 2560x1440 monitor.
+- WINEEMULATEDMODE=2560x1440 in the environment: both options at once, winning over the registry.
+  It is what Gamify sets: the first process of a wineserver's life has it, where a registry value
+  has to be written (by a Wine process) and the wineserver has to exit before it counts.
+  CrossCore tells a runtime with this patch by the variable's name in win32u.so.
+- the work area. monitor_get_info returned the driver's work rectangle, which is in the real
+  screen's coordinates: 3440 wide on a 2560 wide monitor, and a maximized window (Steam) hung 880
+  pixels off the screen. It is mapped like any other rectangle now and clipped to the monitor.
+What the Mac shows is win32u's doing: a window at its place around the centre of the screen, a
+full-screen one stretched over the whole real screen. winemac-screen-read.patch reads the screen
+back in the bottle's coordinates.
+Test: src/dispmodes (dispmodes.exe: the display, modes and work area; set WxH [keep|hold]; windows;
+fit). Details: NOTES.md 2026-12-03, docs/steam-link.md.
+
+--- a/dlls/win32u/sysparams.c	2026-12-04 15:33:10
++++ b/dlls/win32u/sysparams.c	2026-12-04 15:33:10
+@@ -26,6 +26,7 @@
+ 
+ #include <pthread.h>
+ #include <assert.h>
++#include <stdlib.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -160,6 +161,26 @@
+ static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static BOOL emulate_modeset;
++/* Gamify: with EmulateModeset, the mode the primary display starts in (EmulatedMode = "2560x1440"),
++ * for a bottle that is to look like a 16:9 screen on a monitor of another shape */
++static UINT emulated_width, emulated_height;
++
++/* "2560x1440" */
++static BOOL parse_emulated_mode( const char *str )
++{
++    UINT width = 0, height = 0;
++
++    while (*str >= '0' && *str <= '9') width = width * 10 + (*str++ - '0');
++    if (*str == 'x' || *str == 'X')
++    {
++        str++;
++        while (*str >= '0' && *str <= '9') height = height * 10 + (*str++ - '0');
++    }
++    if (width < 320 || height < 200 || *str) return FALSE;
++    emulated_width = width;
++    emulated_height = height;
++    return TRUE;
++}
+ BOOL decorated_mode = TRUE;
+ UINT64 thunk_lock_callback = 0;
+ 
+@@ -1691,7 +1712,17 @@
+     else
+     {
+         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ))
++        {
+             virtual = physical;
++            /* the first enumeration of a wineserver's life: start in the configured emulated mode.
++             * It is also what a program gets back when it restores the registry settings. */
++            if (emulate_modeset && ctx->is_primary && emulated_width && emulated_height &&
++                emulated_width <= physical.dmPelsWidth && emulated_height <= physical.dmPelsHeight)
++            {
++                virtual.dmPelsWidth = emulated_width;
++                virtual.dmPelsHeight = emulated_height;
++            }
++        }
+ 
+         if ((virtual_modes = get_virtual_modes( &virtual, current, &physical, &virtual_count )))
+         {
+@@ -1838,12 +1869,28 @@
+ }
+ 
+ /* display_lock must be held */
++static RECT map_monitor_rect( struct monitor *monitor, RECT rect, UINT dpi_from, MONITOR_DPI_TYPE type_from,
++                              UINT dpi_to, MONITOR_DPI_TYPE type_to );
++
+ static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, UINT dpi )
+ {
+     UINT x, y;
+ 
+     info->rcMonitor = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
+     info->rcWork = map_dpi_rect( monitor->rc_work, monitor_get_dpi( monitor, MDT_DEFAULT, &x, &y ), dpi );
++    /* Gamify: the driver gives the work area in the real screen's coordinates. Under an emulated
++     * mode that is not what programs see: a 3440 wide work area on a 2560 wide monitor, and a
++     * maximized window (Steam) hangs off the screen. Map it like any other rectangle. */
++    if (monitor->source)
++    {
++        RECT raw = monitor_get_rect( monitor, dpi, MDT_RAW_DPI );
++
++        if (!EqualRect( &raw, &info->rcMonitor ))
++        {
++            RECT work = map_monitor_rect( monitor, monitor->rc_work, 0, MDT_RAW_DPI, dpi, MDT_DEFAULT );
++            if (!intersect_rect( &info->rcWork, &work, &info->rcMonitor )) info->rcWork = info->rcMonitor;
++        }
++    }
+     info->dwFlags = is_monitor_primary( monitor ) ? MONITORINFOF_PRIMARY : 0;
+ 
+     if (info->cbSize >= sizeof(MONITORINFOEXW))
+@@ -5464,7 +5511,23 @@
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
++    if (!get_config_key( hkey, appkey, "EmulatedMode", buffer, sizeof(buffer) ))
++    {
++        char str[16];
++        UINT i;
+ 
++        for (i = 0; i < sizeof(str) - 1 && buffer[i]; i++) str[i] = buffer[i] < 0x80 ? buffer[i] : '?';
++        str[i] = 0;
++        parse_emulated_mode( str );
++    }
++    /* Gamify: WINEEMULATEDMODE=<width>x<height> is both options at once and wins over the registry.
++     * A launcher sets it from a bottle's setting, so every process has it from the first one of
++     * the wineserver's life, with no registry value to write (and to have written in time). */
++    {
++        const char *env = getenv( "WINEEMULATEDMODE" );
++        if (env && parse_emulated_mode( env )) emulate_modeset = TRUE;
++    }
++
+ #undef IS_OPTION_TRUE
+ 
+     if (app_compat_flags)

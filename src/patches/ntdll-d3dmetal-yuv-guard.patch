@@ -1,0 +1,154 @@
+ntdll-d3dmetal-yuv-guard.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/ntdll/unix), LGPL-2.1-or-later.
+D3DMetal has no Metal pixel format for planar YUV textures (NV12, P010, P016, 420_OPAQUE, NV11,
+P208, V208, V408): D3D12Device::validateTextureDescriptor lets them through, an MTLTextureDescriptor
+with MTLPixelFormatInvalid is built and Metal aborts the process ("MTLTextureDescriptor has invalid
+pixelFormat (0)"). Steam's overlay asks for an NV12 texture when Remote Play or Game Recording starts
+capturing a Direct3D 12 game (gameoverlayrenderer64 CD3D12Capture) and converts colours on the CPU
+when the creation fails; with D3DMetal the game died instead (in God of War Ragnarok inside
+Streamline's crash handler, which then hung: a frozen white window). When D3DMetal.framework is
+loaded, the seven CreateCommittedResource{,1,2,3} / CreatePlacedResource{,1,2} slots of its
+D3D12Device vtable (__ZTV11D3D12Device, found by symbol and by value, so another D3DMetal build
+either matches or is left alone) are swapped for ms_abi wrappers that return E_INVALIDARG for
+those formats and call through for everything else. Registered from init_non_native_support (CW
+HACK 22434, x86_64 macOS). src/yuvguard is the same guard as a DYLD_INSERT_LIBRARIES library for
+runtimes without this patch, with the D3D12 check nv12test.exe. Details: NOTES.md 2026-12-02,
+docs/steam-link.md.
+
+--- a/dlls/ntdll/unix/loader.c	2026-12-02 01:36:40
++++ b/dlls/ntdll/unix/loader.c	2026-12-02 01:36:40
+@@ -1444,6 +1444,125 @@
+               major >= 23 /* macOS 14 Sonoma */);
+ 
+     return (result == 1) ? TRUE : FALSE;
++}
++
++
++/* Gamify: D3DMetal has no Metal pixel format for planar YUV textures (NV12, P010, ...). It builds
++ * an MTLTextureDescriptor with MTLPixelFormatInvalid for them and Metal aborts the process
++ * ("MTLTextureDescriptor has invalid pixelFormat (0)"). Steam's overlay asks for an NV12 texture
++ * when Remote Play or Game Recording starts capturing a Direct3D 12 game and falls back to
++ * converting colours on the CPU when the creation fails, so a clean E_INVALIDARG is all it needs.
++ * When D3DMetal.framework is loaded, the resource creation slots of its D3D12Device vtable
++ * (__ZTV11D3D12Device) are swapped for wrappers that refuse those formats. The wrappers are
++ * called from PE code like the methods they replace: ms_abi, no TLS, no libc.
++ * src/yuvguard is the same thing as a DYLD_INSERT_LIBRARIES library for runtimes without it. */
++#include <mach-o/loader.h>
++#include <mach-o/nlist.h>
++
++#define YUVGUARD_MSABI __attribute__((ms_abi))
++
++static int yuvguard_is_planar( const void *desc )
++{
++    if (!desc) return 0;
++    switch (*(const unsigned int *)((const char *)desc + 32)) /* D3D12_RESOURCE_DESC(1).Format */
++    {
++    case 103: /* NV12 */ case 104: /* P010 */ case 105: /* P016 */ case 106: /* 420_OPAQUE */
++    case 110: /* NV11 */ case 130: /* P208 */ case 131: /* V208 */ case 132: /* V408 */
++        return 1;
++    }
++    return 0;
++}
++
++typedef int (YUVGUARD_MSABI *yuvguard_ccr0_t)( void *, const void *, int, const void *, int, const void *, const void *, void ** );
++typedef int (YUVGUARD_MSABI *yuvguard_ccr12_t)( void *, const void *, int, const void *, int, const void *, void *, const void *, void ** );
++typedef int (YUVGUARD_MSABI *yuvguard_ccr3_t)( void *, const void *, int, const void *, int, const void *, void *, unsigned int, const void *, const void *, void ** );
++typedef int (YUVGUARD_MSABI *yuvguard_cpr01_t)( void *, void *, unsigned long long, const void *, int, const void *, const void *, void ** );
++typedef int (YUVGUARD_MSABI *yuvguard_cpr2_t)( void *, void *, unsigned long long, const void *, int, const void *, unsigned int, const void *, const void *, void ** );
++
++static yuvguard_ccr0_t yuvguard_o_ccr0;
++static yuvguard_ccr12_t yuvguard_o_ccr1, yuvguard_o_ccr2;
++static yuvguard_ccr3_t yuvguard_o_ccr3;
++static yuvguard_cpr01_t yuvguard_o_cpr0, yuvguard_o_cpr1;
++static yuvguard_cpr2_t yuvguard_o_cpr2;
++
++#define YUVGUARD_REJECT(ppv) do { if (ppv) *(ppv) = 0; return (int)0x80070057; /* E_INVALIDARG */ } while (0)
++
++static YUVGUARD_MSABI int yuvguard_ccr0( void *s, const void *hp, int fl, const void *d, int st, const void *cv, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_ccr0( s, hp, fl, d, st, cv, iid, ppv ); }
++static YUVGUARD_MSABI int yuvguard_ccr1( void *s, const void *hp, int fl, const void *d, int st, const void *cv, void *ps, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_ccr1( s, hp, fl, d, st, cv, ps, iid, ppv ); }
++static YUVGUARD_MSABI int yuvguard_ccr2( void *s, const void *hp, int fl, const void *d, int st, const void *cv, void *ps, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_ccr2( s, hp, fl, d, st, cv, ps, iid, ppv ); }
++static YUVGUARD_MSABI int yuvguard_ccr3( void *s, const void *hp, int fl, const void *d, int lay, const void *cv, void *ps, unsigned int n, const void *fmts, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_ccr3( s, hp, fl, d, lay, cv, ps, n, fmts, iid, ppv ); }
++static YUVGUARD_MSABI int yuvguard_cpr0( void *s, void *h, unsigned long long off, const void *d, int st, const void *cv, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_cpr0( s, h, off, d, st, cv, iid, ppv ); }
++static YUVGUARD_MSABI int yuvguard_cpr1( void *s, void *h, unsigned long long off, const void *d, int st, const void *cv, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_cpr1( s, h, off, d, st, cv, iid, ppv ); }
++static YUVGUARD_MSABI int yuvguard_cpr2( void *s, void *h, unsigned long long off, const void *d, int lay, const void *cv, unsigned int n, const void *fmts, const void *iid, void **ppv )
++{ if (yuvguard_is_planar( d )) YUVGUARD_REJECT( ppv ); return yuvguard_o_cpr2( s, h, off, d, lay, cv, n, fmts, iid, ppv ); }
++
++static const struct { const char *sym; void **orig; void *wrap; } yuvguard_hooks[] =
++{
++    { "__ZN11D3D12Device23CreateCommittedResourceEPK21D3D12_HEAP_PROPERTIES16D3D12_HEAP_FLAGSPK19D3D12_RESOURCE_DESC21D3D12_RESOURCE_STATESPK17D3D12_CLEAR_VALUERK5_GUIDPPv", (void **)&yuvguard_o_ccr0, (void *)yuvguard_ccr0 },
++    { "__ZN11D3D12Device24CreateCommittedResource1EPK21D3D12_HEAP_PROPERTIES16D3D12_HEAP_FLAGSPK19D3D12_RESOURCE_DESC21D3D12_RESOURCE_STATESPK17D3D12_CLEAR_VALUEP30ID3D12ProtectedResourceSessionRK5_GUIDPPv", (void **)&yuvguard_o_ccr1, (void *)yuvguard_ccr1 },
++    { "__ZN11D3D12Device24CreateCommittedResource2EPK21D3D12_HEAP_PROPERTIES16D3D12_HEAP_FLAGSPK20D3D12_RESOURCE_DESC121D3D12_RESOURCE_STATESPK17D3D12_CLEAR_VALUEP30ID3D12ProtectedResourceSessionRK5_GUIDPPv", (void **)&yuvguard_o_ccr2, (void *)yuvguard_ccr2 },
++    { "__ZN11D3D12Device24CreateCommittedResource3EPK21D3D12_HEAP_PROPERTIES16D3D12_HEAP_FLAGSPK20D3D12_RESOURCE_DESC120D3D12_BARRIER_LAYOUTPK17D3D12_CLEAR_VALUEP30ID3D12ProtectedResourceSessionjPK11DXGI_FORMATRK5_GUIDPPv", (void **)&yuvguard_o_ccr3, (void *)yuvguard_ccr3 },
++    { "__ZN11D3D12Device20CreatePlacedResourceEP10ID3D12HeapyPK19D3D12_RESOURCE_DESC21D3D12_RESOURCE_STATESPK17D3D12_CLEAR_VALUERK5_GUIDPPv", (void **)&yuvguard_o_cpr0, (void *)yuvguard_cpr0 },
++    { "__ZN11D3D12Device21CreatePlacedResource1EP10ID3D12HeapyPK20D3D12_RESOURCE_DESC121D3D12_RESOURCE_STATESPK17D3D12_CLEAR_VALUERK5_GUIDPPv", (void **)&yuvguard_o_cpr1, (void *)yuvguard_cpr1 },
++    { "__ZN11D3D12Device21CreatePlacedResource2EP10ID3D12HeapyPK20D3D12_RESOURCE_DESC120D3D12_BARRIER_LAYOUTPK17D3D12_CLEAR_VALUEjPK11DXGI_FORMATRK5_GUIDPPv", (void **)&yuvguard_o_cpr2, (void *)yuvguard_cpr2 },
++};
++#define YUVGUARD_HOOKS (sizeof(yuvguard_hooks) / sizeof(yuvguard_hooks[0]))
++
++static void yuvguard_add_image( const struct mach_header *header, intptr_t slide )
++{
++    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
++    const struct load_command *lc = (const struct load_command *)(mh + 1);
++    const struct symtab_command *symtab = NULL;
++    const struct segment_command_64 *linkedit = NULL;
++    uintptr_t vtable = 0, addrs[YUVGUARD_HOOKS] = {0}, *slots, page;
++    const struct nlist_64 *syms;
++    const char *strs, *name;
++    unsigned int i, j;
++    Dl_info info;
++
++    if (header->magic != MH_MAGIC_64 || !dladdr( header, &info ) || !info.dli_fname) return;
++    if (!strstr( info.dli_fname, "D3DMetal.framework/" ) || strstr( info.dli_fname, ".dylib" )) return;
++
++    for (i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
++    {
++        if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
++        else if (lc->cmd == LC_SEGMENT_64 && !strcmp( ((const struct segment_command_64 *)lc)->segname, "__LINKEDIT" ))
++            linkedit = (const struct segment_command_64 *)lc;
++    }
++    if (!symtab || !linkedit) return;
++    syms = (const struct nlist_64 *)(linkedit->vmaddr + slide + symtab->symoff - linkedit->fileoff);
++    strs = (const char *)(linkedit->vmaddr + slide + symtab->stroff - linkedit->fileoff);
++    for (i = 0; i < symtab->nsyms; i++)
++    {
++        if ((syms[i].n_type & N_TYPE) != N_SECT || !syms[i].n_un.n_strx) continue;
++        name = strs + syms[i].n_un.n_strx;
++        if (!strcmp( name, "__ZTV11D3D12Device" )) vtable = syms[i].n_value + slide;
++        else for (j = 0; j < YUVGUARD_HOOKS; j++)
++            if (!addrs[j] && !strcmp( name, yuvguard_hooks[j].sym )) addrs[j] = syms[i].n_value + slide;
++    }
++    if (!vtable) return; /* another D3DMetal: nothing to guard with */
++
++    slots = (uintptr_t *)vtable;
++    for (i = 0; i < 512; i++)
++    {
++        for (j = 0; j < YUVGUARD_HOOKS; j++)
++        {
++            if (!addrs[j] || slots[i] != addrs[j] || *yuvguard_hooks[j].orig) continue;
++            page = (uintptr_t)&slots[i] & ~(uintptr_t)(vm_page_size - 1);
++            if (mprotect( (void *)page, vm_page_size, PROT_READ | PROT_WRITE ) &&
++                vm_protect( mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY ))
++                continue;
++            *yuvguard_hooks[j].orig = (void *)addrs[j];
++            slots[i] = (uintptr_t)yuvguard_hooks[j].wrap;
++            mprotect( (void *)page, vm_page_size, PROT_READ );
++        }
++    }
+ }
+ 
+ static void init_non_native_support(void)
+@@ -1453,6 +1572,9 @@
+     register_non_native_code_region = NULL;
+     supports_non_native_code_regions = NULL;
+ 
++    /* Gamify: also runs for the images loaded so far (yuvguard_add_image above) */
++    _dyld_register_func_for_add_image( yuvguard_add_image );
++
+     if (!libd3dshared_path || !sonoma_or_later())
+         return;
+ 

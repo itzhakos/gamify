@@ -1,0 +1,885 @@
+winecoreaudio-loopback.patch - Gamify patch over CrossOver 25.1.0 Wine (dlls/winecoreaudio.drv), LGPL-2.1-or-later.
+WASAPI loopback capture (AUDCLNT_STREAMFLAGS_LOOPBACK) for the Mac audio driver. mmdevapi asks its
+backend for a capture device that carries what a render endpoint plays (get_loopback_capture_device;
+winepulse answers with the sink's monitor source); winecoreaudio had no answer, so Initialize failed
+with E_NOTIMPL and Steam Remote Play / Game Recording streamed no sound ("couldn't initialize the
+audio client loopback: 0x80004001"). macOS has no loopback device and tapping the system mix needs a
+recording permission, so the driver keeps its own bus: every render stream of every process in the
+prefix adds what it plays to a ring in POSIX shared memory (/wlb1-<dev>-<ino> of WINEPREFIX, float
+stereo 48 kHz, 65536 frames), addressed by the host clock of the render callback's timestamp, and a
+loopback client reads it through a capture stream that has no audio unit (device name
+"wine-loopback:<render device uid>", a thread 20 ms behind the clock feeding the usual cap_buffer and
+AudioConverter). Writers do nothing while nobody has read for two seconds. Only audio played through
+Wine in the same prefix is captured. A loopback stream never touches the device (set_volumes would
+set the speaker volume). WINELOOPBACKMUTE makes render streams play silence on the device while
+their audio still reaches the bus: "always", or "loopback" = only while a loopback client is reading
+(a host that should stay quiet while its audio is streamed; "always" serves unattended tests).
+Capture timestamps: the driver computed the QPC position as stamp * 10000000 / freq, which leaves
+the INT64 range after 25.6 hours of uptime and is negative for every other 25.6 hours from then on
+(Steam: "init=18446743...", every sample counted in drop_after, no sound on the client);
+qpc_now_100ns() replaces it for every capture stream and for IAudioClock. A loopback packet gets the
+time its first frame was played (the reader's bus position less what waits in the buffers) instead
+of the time of the read: steps of exactly one period, no "Over 960 sample audio gap" in Steam.
+Keep-alive: a process with a loopback stream also runs a silent output unit. CoreAudio then holds
+its AudioHAL assertion for the process, which keeps the non-focal role when macOS Game Mode gives
+every other app the background role (launchservicesd.gameconsole); without it Steam's encoder took
+50 ms a frame instead of 4 while the game was frontmost and full screen. WINELOOPBACKNOKEEPALIVE
+(any value) turns it off.
+A render device that left: a loopback client asks the render endpoint for its mix format first, and
+for a device CoreAudio no longer has (Bluetooth headphones that moved to another Apple device while
+the process still had them as its default endpoint) the driver answered E_FAIL; Steam logged
+"Audio recording init failed, couldn't get mix format: 0x80004005" and streamed no sound for the whole
+session, and for every later one until it was restarted. The bus needs no device, so such an
+endpoint now gets the bus's format (48 kHz stereo float) and the loopback stream works as usual.
+The keep-alive runs on the default output unit, which follows the system's default device, and not
+on the device the loopback was asked for.
+Test: src/looptest (play/rec, 64- and 32-bit; rec reports the packets' QPC lag, step error, negative
+stamps; "rec <s> <wav> polled <name>" records from a named endpoint, present or not). Details:
+NOTES.md 2026-12-02, docs/steam-link.md.
+
+--- a/dlls/winecoreaudio.drv/coreaudio.c	2026-12-02 21:31:05
++++ b/dlls/winecoreaudio.drv/coreaudio.c	2026-12-02 23:34:05
+@@ -42,6 +42,12 @@
+ #include <fcntl.h>
+ #include <fenv.h>
+ #include <unistd.h>
++#include <math.h>
++#include <time.h>
++#include <sched.h>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <mach/mach_time.h>
+ 
+ #include <CoreAudio/CoreAudio.h>
+ #include <AudioToolbox/AudioFormat.h>
+@@ -110,6 +116,18 @@
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++
++    /* loopback bus: a render stream adds what it plays, a loopback stream reads (loop_bus below) */
++    struct loop_bus *loop_bus;
++    int loop_kind;
++    BOOL loop_reader, loop_quit, loop_anchored, loop_thread_started;
++    pthread_t loop_thread;
++    UINT64 loop_pos;
++    UINT64 loop_rd;   /* reader: bus frame after the last one pushed to cap_buffer */
++    AudioDeviceID loop_dev;            /* reader: the render device the loopback stands for */
++    AudioComponentInstance loop_unit;  /* reader: silent output that keeps the process an audio client */
++    double loop_phase;
++    float loop_prev[2];
+ };
+ 
+ static const REFERENCE_TIME def_period = 100000;
+@@ -398,6 +416,530 @@
+         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
+ }
+ 
++static HRESULT ca_get_audiodesc(AudioStreamBasicDescription *desc, const WAVEFORMATEX *fmt);
++
++/* Gamify: WASAPI loopback (AUDCLNT_STREAMFLAGS_LOOPBACK) between Wine processes.
++ *
++ * macOS has no loopback device and tapping the system mix needs a recording permission, so the
++ * driver keeps its own: every render stream of every process in the prefix also adds what it plays
++ * to a shared ring (POSIX shm, float stereo at LOOP_RATE), and a loopback client reads the ring
++ * through a capture stream that has no audio unit. Frames are addressed by the host clock (the
++ * time they reach the device), so several writers line up without knowing each other and the
++ * reader, which stays LOOP_READER_DELAY behind the clock, needs no clock recovery. Writers do
++ * nothing while nobody has read for two seconds. Only audio played through Wine is captured. */
++
++#define LOOP_PREFIX "wine-loopback:"
++#define LOOP_RATE 48000
++#define LOOP_RING 65536                       /* frames, power of two (1.37 s) */
++#define LOOP_READER_DELAY (LOOP_RATE / 50)    /* 20 ms */
++#define LOOP_REANCHOR (LOOP_RATE / 50)        /* a writer 20 ms off its timestamps starts over */
++#define LOOP_CHUNK 480
++
++struct loop_bus
++{
++    volatile int lock;            /* 0, or the pid inside loop_lock() */
++    int pad;
++    volatile UINT64 head;         /* frames below head hold this lap's audio (or silence) */
++    volatile UINT64 reader_time;  /* ns clock of the last read */
++    float data[LOOP_RING * 2];
++};
++
++enum { LOOP_NONE, LOOP_U8, LOOP_S16, LOOP_S24, LOOP_S32, LOOP_F32, LOOP_F64 };
++
++static struct loop_bus *loop_bus_map;
++static pthread_once_t loop_bus_once = PTHREAD_ONCE_INIT;
++
++static void loop_bus_init(void)
++{
++    const char *prefix = getenv("WINEPREFIX");
++    struct loop_bus *bus;
++    struct stat st;
++    char name[32];
++    int fd;
++
++    if(!prefix || stat(prefix, &st)) return;
++    /* PSHMNAMLEN is 31 */
++    snprintf(name, sizeof(name), "/wlb1-%x-%llx", (unsigned int)st.st_dev, (unsigned long long)st.st_ino);
++    if((fd = shm_open(name, O_RDWR | O_CREAT, 0600)) < 0){
++        WARN("shm_open %s failed: %s\n", name, strerror(errno));
++        return;
++    }
++    /* a new object is all zeroes, which is a valid empty bus; macOS sizes a shm object only once */
++    if(!fstat(fd, &st) && st.st_size < sizeof(*bus)) ftruncate(fd, sizeof(*bus));
++    if(!fstat(fd, &st) && st.st_size >= sizeof(*bus)){
++        bus = mmap(NULL, sizeof(*bus), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if(bus != MAP_FAILED) loop_bus_map = bus;
++    }
++    close(fd);
++    if(!loop_bus_map) WARN("could not map the loopback bus %s\n", name);
++}
++
++static struct loop_bus *loop_bus_get(void)
++{
++    pthread_once(&loop_bus_once, loop_bus_init);
++    return loop_bus_map;
++}
++
++static UINT64 loop_now_ns(void)
++{
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++/* WINELOOPBACKMUTE: render streams play silence on the device while what they play still reaches
++ * the bus. "always": every stream of the process; "loopback": while a loopback client is reading
++ * (a host that should stay quiet while its audio is streamed). Unset: the device plays as usual. */
++static BOOL loop_mute_output(void)
++{
++    static int mode = -1;
++    struct loop_bus *bus = loop_bus_map;
++    UINT64 reader;
++
++    if(mode < 0){
++        const char *env = getenv("WINELOOPBACKMUTE");
++        mode = !env ? 0 : !strcmp(env, "always") ? 1 : !strcmp(env, "loopback") ? 2 : 0;
++    }
++    if(mode == 2)
++        return bus && (reader = bus->reader_time) && (INT64)(loop_now_ns() - reader) < 2000000000ll;
++    return mode == 1;
++}
++
++static BOOL loop_is_device(const char *device)
++{
++    return device && !strncmp(device, LOOP_PREFIX, sizeof(LOOP_PREFIX) - 1);
++}
++
++/* a loopback device stands for the render device it was made from */
++static EDataFlow loop_flow(const char *device, EDataFlow flow)
++{
++    return loop_is_device(device) ? eRender : flow;
++}
++
++static UINT64 loop_host_to_ns(UINT64 host)
++{
++    static mach_timebase_info_data_t tb;
++    if(!tb.denom) mach_timebase_info(&tb);
++    return host * tb.numer / tb.denom;
++}
++
++static UINT64 loop_ns_to_frames(UINT64 ns)
++{
++    return ns / 1000000000 * LOOP_RATE + ns % 1000000000 * LOOP_RATE / 1000000000;
++}
++
++static UINT64 loop_frames_to_ns(UINT64 frames)
++{
++    return frames / LOOP_RATE * 1000000000 + frames % LOOP_RATE * 1000000000 / LOOP_RATE;
++}
++
++/* the performance counter in 100 ns units. stamp * 10000000 / freq, as this file used to compute
++ * it, leaves the INT64 range after 25.6 hours of uptime (the counter is 100 ns ticks since boot)
++ * and is negative for every other 25.6 hours from then on. */
++static UINT64 qpc_now_100ns(void)
++{
++    LARGE_INTEGER stamp, freq;
++
++    NtQueryPerformanceCounter(&stamp, &freq);
++    if(freq.QuadPart == 10000000) return stamp.QuadPart;
++    return stamp.QuadPart / freq.QuadPart * 10000000 + stamp.QuadPart % freq.QuadPart * 10000000 / freq.QuadPart;
++}
++
++static void loop_lock(struct loop_bus *bus)
++{
++    int self = getpid(), spins = 0;
++
++    while(!__sync_bool_compare_and_swap(&bus->lock, 0, self)){
++        if(++spins > 4000){ /* the holder died or stalled inside a few dozen instructions: take over */
++            bus->lock = self;
++            break;
++        }
++        if(spins > 100) sched_yield();
++    }
++}
++
++static void loop_unlock(struct loop_bus *bus)
++{
++    __sync_lock_release(&bus->lock);
++}
++
++/* with the lock held: make every frame below end valid, clearing what the last lap left */
++static void loop_advance(struct loop_bus *bus, UINT64 end)
++{
++    UINT64 head = bus->head;
++    UINT32 pos, n, chunk;
++
++    if(end <= head) return;
++    if(end - head >= LOOP_RING)
++        memset(bus->data, 0, sizeof(bus->data));
++    else{
++        pos = head & (LOOP_RING - 1);
++        n = end - head;
++        chunk = min(n, LOOP_RING - pos);
++        memset(bus->data + pos * 2, 0, chunk * 2 * sizeof(float));
++        if(n > chunk) memset(bus->data, 0, (n - chunk) * 2 * sizeof(float));
++    }
++    bus->head = end;
++}
++
++static int loop_format_kind(const WAVEFORMATEX *fmt)
++{
++    const WAVEFORMATEXTENSIBLE *fmtex = (const WAVEFORMATEXTENSIBLE *)fmt;
++    BOOL pcm = fmt->wFormatTag == WAVE_FORMAT_PCM ||
++        (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM));
++    BOOL flt = fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
++        (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
++
++    if(!fmt->nChannels || fmt->nChannels > 8 || !fmt->nSamplesPerSec) return LOOP_NONE;
++    if(fmt->nBlockAlign != fmt->nChannels * fmt->wBitsPerSample / 8) return LOOP_NONE;
++    if(pcm) switch(fmt->wBitsPerSample){
++        case 8: return LOOP_U8;
++        case 16: return LOOP_S16;
++        case 24: return LOOP_S24;
++        case 32: return LOOP_S32;
++    }
++    if(flt) switch(fmt->wBitsPerSample){
++        case 32: return LOOP_F32;
++        case 64: return LOOP_F64;
++    }
++    return LOOP_NONE;
++}
++
++static inline float loop_get_sample(const BYTE *p, int kind)
++{
++    switch(kind){
++    case LOOP_U8: return (*p - 128) / 128.0f;
++    case LOOP_S16: return *(const short *)p / 32768.0f;
++    case LOOP_S24: return ((int)((p[0] << 8) | (p[1] << 16) | ((unsigned int)p[2] << 24)) >> 8) / 8388608.0f;
++    case LOOP_S32: return *(const int *)p / 2147483648.0f;
++    case LOOP_F32: return *(const float *)p;
++    case LOOP_F64: return *(const double *)p;
++    }
++    return 0.0f;
++}
++
++static inline void loop_put_sample(BYTE *p, int kind, float v)
++{
++    if(kind != LOOP_F32 && kind != LOOP_F64){
++        if(v > 1.0f) v = 1.0f;
++        else if(v < -1.0f) v = -1.0f;
++    }
++    switch(kind){
++    case LOOP_U8: *p = (BYTE)(v * 127.0f + 128.0f); break;
++    case LOOP_S16: *(short *)p = (short)(v * 32767.0f); break;
++    case LOOP_S24: { int i = (int)(v * 8388607.0f); p[0] = i; p[1] = i >> 8; p[2] = i >> 16; break; }
++    case LOOP_S32: *(int *)p = (int)(v * 2147483520.0f); break;
++    case LOOP_F32: *(float *)p = v; break;
++    case LOOP_F64: *(double *)p = v; break;
++    }
++}
++
++/* one frame of a render stream as stereo (WAVE channel order: FL FR FC LFE BL BR SL SR) */
++static inline void loop_get_frame(const BYTE *p, int kind, int nch, int bps, float *lr)
++{
++    float c;
++
++    if(nch == 1){
++        lr[0] = lr[1] = loop_get_sample(p, kind);
++        return;
++    }
++    lr[0] = loop_get_sample(p, kind);
++    lr[1] = loop_get_sample(p + bps, kind);
++    if(nch == 4){
++        lr[0] += 0.7071f * loop_get_sample(p + 2 * bps, kind);
++        lr[1] += 0.7071f * loop_get_sample(p + 3 * bps, kind);
++        return;
++    }
++    if(nch >= 3){
++        c = 0.7071f * loop_get_sample(p + 2 * bps, kind);
++        lr[0] += c;
++        lr[1] += c;
++    }
++    if(nch >= 6){
++        lr[0] += 0.7071f * loop_get_sample(p + 4 * bps, kind);
++        lr[1] += 0.7071f * loop_get_sample(p + 5 * bps, kind);
++    }
++    if(nch >= 8){
++        lr[0] += 0.7071f * loop_get_sample(p + 6 * bps, kind);
++        lr[1] += 0.7071f * loop_get_sample(p + 7 * bps, kind);
++    }
++}
++
++static void loop_add(struct loop_bus *bus, UINT64 start, const float *buf, UINT32 n)
++{
++    UINT32 i, p;
++
++    loop_lock(bus);
++    loop_advance(bus, start + n);
++    if(start + LOOP_RING > bus->head){ /* else these frames are a whole lap late */
++        for(i = 0; i < n; i++){
++            p = (start + i) & (LOOP_RING - 1);
++            bus->data[p * 2] += buf[i * 2];
++            bus->data[p * 2 + 1] += buf[i * 2 + 1];
++        }
++    }
++    loop_unlock(bus);
++}
++
++/* called from the render callback with the nframes just handed to CoreAudio (stream format) */
++static void loop_write(struct coreaudio_stream *stream, const BYTE *src, UINT32 nframes, const AudioTimeStamp *ts)
++{
++    struct loop_bus *bus = stream->loop_bus;
++    const int kind = stream->loop_kind, nch = stream->fmt->nChannels, bps = stream->fmt->wBitsPerSample / 8;
++    const UINT32 block = stream->fmt->nBlockAlign, rate = stream->fmt->nSamplesPerSec;
++    UINT64 now = loop_now_ns(), reader = bus->reader_time, t = now, expected;
++    float buf[LOOP_CHUNK * 2], cur[2], next[2];
++    UINT32 n = 0, i;
++
++    if(!reader || (INT64)(now - reader) > 2000000000ll){
++        stream->loop_anchored = FALSE;
++        return;
++    }
++
++    if(ts && (ts->mFlags & kAudioTimeStampHostTimeValid)){
++        t = loop_host_to_ns(ts->mHostTime);
++        if((INT64)(t - now) > 500000000ll || (INT64)(now - t) > 100000000ll) t = now;
++    }
++    expected = loop_ns_to_frames(t);
++    if(!stream->loop_anchored || llabs((INT64)(expected - stream->loop_pos)) > LOOP_REANCHOR){
++        stream->loop_pos = expected;
++        stream->loop_phase = 0.0;
++        stream->loop_prev[0] = stream->loop_prev[1] = 0.0f;
++        stream->loop_anchored = TRUE;
++    }
++
++    if(rate == LOOP_RATE){
++        for(i = 0; i < nframes; i++){
++            loop_get_frame(src + i * block, kind, nch, bps, buf + n * 2);
++            if(++n == LOOP_CHUNK || i == nframes - 1){
++                loop_add(bus, stream->loop_pos, buf, n);
++                stream->loop_pos += n;
++                n = 0;
++            }
++        }
++    }else{
++        /* linear interpolation; phase is the next output frame's position in input frames, where
++         * -1 is the last frame of the previous buffer */
++        const double step = (double)rate / LOOP_RATE;
++        double pos = stream->loop_phase;
++
++        while(pos < (double)nframes - 1.0){
++            int i0 = (int)floor(pos);
++            float f = pos - i0;
++
++            if(i0 < 0){
++                cur[0] = stream->loop_prev[0];
++                cur[1] = stream->loop_prev[1];
++            }else
++                loop_get_frame(src + i0 * block, kind, nch, bps, cur);
++            loop_get_frame(src + (i0 + 1) * block, kind, nch, bps, next);
++            buf[n * 2] = cur[0] + (next[0] - cur[0]) * f;
++            buf[n * 2 + 1] = cur[1] + (next[1] - cur[1]) * f;
++            pos += step;
++            if(++n == LOOP_CHUNK){
++                loop_add(bus, stream->loop_pos, buf, n);
++                stream->loop_pos += n;
++                n = 0;
++            }
++        }
++        if(n){
++            loop_add(bus, stream->loop_pos, buf, n);
++            stream->loop_pos += n;
++        }
++        stream->loop_phase = pos - nframes;
++        if(nframes) loop_get_frame(src + (nframes - 1) * block, kind, nch, bps, stream->loop_prev);
++    }
++}
++
++/* the loopback capture stream's stand-in for ca_capture_cb: same cap_buffer bookkeeping */
++static void loop_capture_push(struct coreaudio_stream *stream, const BYTE *src, UINT32 nframes, UINT64 end)
++{
++    const UINT32 block = stream->fmt->nBlockAlign;
++    UINT32 wri, chunk;
++
++    os_unfair_lock_lock(&stream->lock);
++    stream->loop_rd = end;
++    if(stream->playing && nframes <= stream->cap_bufsize_frames){
++        wri = (stream->cap_offs_frames + stream->cap_held_frames) % stream->cap_bufsize_frames;
++        chunk = min(nframes, stream->cap_bufsize_frames - wri);
++        memcpy(stream->cap_buffer + wri * block, src, chunk * block);
++        if(nframes > chunk) memcpy(stream->cap_buffer, src + chunk * block, (nframes - chunk) * block);
++
++        stream->cap_held_frames += nframes;
++        if(stream->cap_held_frames > stream->cap_bufsize_frames){
++            stream->cap_offs_frames += stream->cap_held_frames % stream->cap_bufsize_frames;
++            stream->cap_offs_frames %= stream->cap_bufsize_frames;
++            stream->cap_held_frames = stream->cap_bufsize_frames;
++        }
++    }
++    os_unfair_lock_unlock(&stream->lock);
++}
++
++static void *loop_reader_thread(void *arg)
++{
++    struct coreaudio_stream *stream = arg;
++    struct loop_bus *bus = stream->loop_bus;
++    const int kind = stream->loop_kind, nch = stream->fmt->nChannels, bps = stream->fmt->wBitsPerSample / 8;
++    const UINT32 block = stream->fmt->nBlockAlign;
++    float buf[LOOP_CHUNK * 2];
++    BYTE out[LOOP_CHUNK * 8 * 8];
++    UINT64 rd = 0, now, target;
++    UINT32 n, i, p;
++
++    pthread_setname_np("wine_coreaudio_loopback");
++
++    while(!stream->loop_quit){
++        now = loop_now_ns();
++        bus->reader_time = now;
++        target = loop_ns_to_frames(now) - LOOP_READER_DELAY;
++        if(!rd || target < rd || target - rd > LOOP_RATE / 2) rd = target; /* start, or we were stopped */
++
++        while(rd < target){
++            n = min(target - rd, LOOP_CHUNK);
++
++            loop_lock(bus);
++            loop_advance(bus, rd + n);
++            for(i = 0; i < n; i++){
++                p = (rd + i) & (LOOP_RING - 1);
++                buf[i * 2] = bus->data[p * 2];
++                buf[i * 2 + 1] = bus->data[p * 2 + 1];
++            }
++            loop_unlock(bus);
++
++            if(nch == 1)
++                for(i = 0; i < n; i++) loop_put_sample(out + i * block, kind, (buf[i * 2] + buf[i * 2 + 1]) * 0.5f);
++            else{
++                if(nch > 2) memset(out, kind == LOOP_U8 ? 128 : 0, n * block);
++                for(i = 0; i < n; i++){
++                    loop_put_sample(out + i * block, kind, buf[i * 2]);
++                    loop_put_sample(out + i * block + bps, kind, buf[i * 2 + 1]);
++                }
++            }
++            loop_capture_push(stream, out, n, rd + n);
++            rd += n;
++        }
++        usleep(5000);
++    }
++    return NULL;
++}
++
++/* create_stream for a loopback device: the capture stream's buffers and converter, no audio unit */
++static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid);
++
++/* A process that records what the prefix plays is doing media work (Steam encoding a Remote Play
++ * stream), but macOS sees an app with no audio of its own and, in Game Mode, gives every app but the
++ * game the background role (launchservicesd.gameconsole: E-cores, lowest priority): Steam's encoder
++ * went from 4 ms to 50 ms a frame. A running output unit makes CoreAudio hold its AudioHAL assertion
++ * for the process, which keeps the non-focal role, and it also keeps App Nap away. It plays zeroes. */
++static OSStatus loop_silence_cb(void *user, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
++                                UInt32 bus, UInt32 nframes, AudioBufferList *data)
++{
++    UInt32 i;
++
++    for(i = 0; i < data->mNumberBuffers; i++)
++        if(data->mBuffers[i].mData) memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
++    return noErr;
++}
++
++static AudioComponentInstance loop_default_output_unit(void)
++{
++    AudioComponentDescription desc;
++    AudioComponentInstance unit;
++    AudioComponent comp;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.componentType = kAudioUnitType_Output;
++    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
++    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
++    if(!(comp = AudioComponentFindNext(NULL, &desc))) return NULL;
++    if(AudioComponentInstanceNew(comp, &unit) != noErr) return NULL;
++    return unit;
++}
++
++static void loop_keepalive_start(struct coreaudio_stream *stream)
++{
++    AURenderCallbackStruct input;
++    AudioComponentInstance unit;
++    BOOL fenv_stored = TRUE;
++    fenv_t fenv;
++    OSStatus sc;
++
++    if(getenv("WINELOOPBACKNOKEEPALIVE")) return;
++    /* the default output unit, not the device the loopback was asked for: it follows the system's
++     * default device, so it keeps running when that device goes away (AirPods moving to an iPad) */
++    if(!(unit = loop_default_output_unit()) && !(unit = get_audiounit(eRender, stream->loop_dev))) return;
++
++    input.inputProc = loop_silence_cb;
++    input.inputProcRefCon = stream;
++    sc = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
++                              &input, sizeof(input));
++    if(sc == noErr){
++        if(feholdexcept(&fenv)) fenv_stored = FALSE;
++        sc = AudioUnitInitialize(unit);
++        if(fenv_stored) fesetenv(&fenv);
++    }
++    if(sc == noErr && (sc = AudioOutputUnitStart(unit)) != noErr) AudioUnitUninitialize(unit);
++    if(sc != noErr){
++        WARN("Couldn't start the loopback keep-alive output: %x\n", (int)sc);
++        AudioComponentInstanceDispose(unit);
++        return;
++    }
++    stream->loop_unit = unit;
++}
++
++static void loop_keepalive_stop(struct coreaudio_stream *stream)
++{
++    if(!stream->loop_unit) return;
++    AudioOutputUnitStop(stream->loop_unit);
++    AudioUnitUninitialize(stream->loop_unit);
++    AudioComponentInstanceDispose(stream->loop_unit);
++    stream->loop_unit = NULL;
++}
++
++static HRESULT loop_create_reader(struct coreaudio_stream *stream)
++{
++    AudioStreamBasicDescription desc;
++    BOOL fenv_stored = TRUE;
++    fenv_t fenv;
++    OSStatus sc;
++    HRESULT hr;
++
++    if(!stream->loop_bus || stream->loop_kind == LOOP_NONE) return AUDCLNT_E_UNSUPPORTED_FORMAT;
++    if(FAILED(hr = ca_get_audiodesc(&desc, stream->fmt))) return hr;
++
++    /* the thread delivers the stream's own format at the bus rate; the converter does the rate */
++    stream->dev_desc = desc;
++    stream->dev_desc.mSampleRate = LOOP_RATE;
++
++    if(feholdexcept(&fenv)) fenv_stored = FALSE;
++    sc = AudioConverterNew(&stream->dev_desc, &desc, &stream->converter);
++    if(fenv_stored) fesetenv(&fenv);
++    if(sc != noErr){
++        WARN("Couldn't create audio converter: %x\n", (int)sc);
++        return osstatus_to_hresult(sc);
++    }
++    return S_OK;
++}
++
++static NTSTATUS unix_get_loopback_capture_device(void *args)
++{
++    struct get_loopback_capture_device_params *params = args;
++    UINT32 len;
++
++    if(!params->device || loop_is_device(params->device) || !loop_bus_get()){
++        params->result = E_FAIL;
++        return STATUS_SUCCESS;
++    }
++    len = sizeof(LOOP_PREFIX) + strlen(params->device);
++    if(!params->ret_device || params->ret_device_len < len){
++        params->ret_device_len = len;
++        params->result = STATUS_BUFFER_TOO_SMALL;
++        return STATUS_SUCCESS;
++    }
++    strcpy(params->ret_device, LOOP_PREFIX);
++    strcat(params->ret_device, params->device);
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
+ /* CA is pulling data from us */
+ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+@@ -432,6 +974,11 @@
+ 
+     os_unfair_lock_unlock(&stream->lock);
+ 
++    if(to_copy_frames && stream->loop_bus && stream->loop_kind != LOOP_NONE)
++        loop_write(stream, data->mBuffers[0].mData, nframes, ts);
++    if(loop_mute_output())
++        silence_buffer(stream, data->mBuffers[0].mData, nframes);
++
+     return noErr;
+ }
+ 
+@@ -701,6 +1248,8 @@
+         .mSelector = kAudioHardwarePropertyTranslateUIDToDevice,
+     };
+ 
++    if(loop_is_device(device)) device += sizeof(LOOP_PREFIX) - 1;
++
+     uid = CFStringCreateWithCStringNoCopy(NULL, device, kCFStringEncodingUTF8, kCFAllocatorNull);
+ 
+     size = sizeof(id);
+@@ -744,10 +1293,22 @@
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+     stream->share = params->share;
++    stream->loop_bus = loop_bus_get();
++    stream->loop_kind = loop_format_kind(stream->fmt);
++    stream->loop_reader = stream->flow == eCapture && loop_is_device(params->device);
+ 
+     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
++
++    if(stream->loop_reader){
++        /* no device behind it: nothing may touch dev_id (set_volumes would set the speaker volume) */
++        stream->loop_dev = stream->dev_id;
++        stream->dev_id = kAudioObjectUnknown;
++        params->result = loop_create_reader(stream);
++        if(FAILED(params->result)) goto end;
++        goto buffers;
++    }
+ 
+     if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id))){
+         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+@@ -805,6 +1366,7 @@
+         goto end;
+     }
+ 
++buffers:
+     size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+     if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+                                &size, MEM_COMMIT, PAGE_READWRITE)){
+@@ -819,6 +1381,19 @@
+     }
+     params->result = S_OK;
+ 
++    if(stream->loop_reader){
++        if(!stream->cap_buffer || stream->cap_bufsize_frames < LOOP_CHUNK ||
++           pthread_create(&stream->loop_thread, NULL, loop_reader_thread, stream)){
++            params->result = E_OUTOFMEMORY;
++            size = 0;
++            NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, &size, MEM_RELEASE);
++            free(stream->cap_buffer);
++        }else{
++            stream->loop_thread_started = TRUE;
++            loop_keepalive_start(stream);
++        }
++    }
++
+ end:
+     if(FAILED(params->result)){
+         if(stream->converter) AudioConverterDispose(stream->converter);
+@@ -850,6 +1425,12 @@
+         AudioComponentInstanceDispose(stream->unit);
+     }
+ 
++    if(stream->loop_thread_started){
++        stream->loop_quit = TRUE;
++        pthread_join(stream->loop_thread, NULL);
++    }
++    loop_keepalive_stop(stream);
++
+     if(stream->converter) AudioConverterDispose(stream->converter);
+     free(stream->resamp_buffer);
+     free(stream->wrap_buffer);
+@@ -1027,7 +1608,7 @@
+ 
+     params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+ 
+-    addr.mScope = get_scope(params->flow);
++    addr.mScope = get_scope(loop_flow(params->device, params->flow));
+     addr.mElement = 0;
+     addr.mSelector = kAudioDevicePropertyPreferredChannelLayout;
+ 
+@@ -1059,13 +1640,23 @@
+     }
+ 
+     if(params->fmt->Format.nChannels == 0){
+-        addr.mScope = get_scope(params->flow);
++        addr.mScope = get_scope(loop_flow(params->device, params->flow));
+         addr.mElement = 0;
+         addr.mSelector = kAudioDevicePropertyStreamConfiguration;
+ 
+         sc = AudioObjectGetPropertyDataSize(dev_id, &addr, 0, NULL, &size);
+         if(sc != noErr){
+             WARN("Unable to get size for _StreamConfiguration property: %x\n", (int)sc);
++            /* A render device that cannot be asked is one that just left (Bluetooth headphones
++             * moving to another Apple device while still the default output). A loopback client
++             * (Steam: "couldn't get mix format: 0x80004005", then no sound for the whole stream)
++             * needs no device, only a format: give it the loopback bus's. */
++            if(loop_flow(params->device, params->flow) == eRender && loop_bus_get()){
++                params->fmt->Format.nChannels = 2;
++                params->fmt->dwChannelMask = get_channel_mask(2);
++                rate = LOOP_RATE;
++                goto have_rate;
++            }
+             params->result = osstatus_to_hresult(sc);
+             return STATUS_SUCCESS;
+         }
+@@ -1097,9 +1688,13 @@
+     sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, &rate);
+     if(sc != noErr){
+         WARN("Unable to get _NominalSampleRate property: %x\n", (int)sc);
+-        params->result = osstatus_to_hresult(sc);
+-        return STATUS_SUCCESS;
++        if(loop_flow(params->device, params->flow) != eRender || !loop_bus_get()){
++            params->result = osstatus_to_hresult(sc);
++            return STATUS_SUCCESS;
++        }
++        rate = LOOP_RATE;
+     }
++have_rate:
+     params->fmt->Format.nSamplesPerSec = rate;
+ 
+     params->fmt->Format.wBitsPerSample = 32;
+@@ -1153,10 +1748,10 @@
+         params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
+         return STATUS_SUCCESS;
+     }
+-    unit = get_audiounit(params->flow, dev_id);
++    unit = get_audiounit(loop_flow(params->device, params->flow), dev_id);
+ 
+     converter = NULL;
+-    params->result = ca_setup_audiounit(params->flow, unit, params->fmt_in, &dev_desc, &converter);
++    params->result = ca_setup_audiounit(loop_flow(params->device, params->flow), unit, params->fmt_in, &dev_desc, &converter);
+     AudioComponentInstanceDispose(unit);
+     if(FAILED(params->result)) goto unsupported;
+     if(converter) AudioConverterDispose(converter);
+@@ -1366,6 +1961,12 @@
+     UInt32 latency, stream_latency, size;
+     AudioObjectPropertyAddress addr;
+     OSStatus sc;
++
++    if(stream->loop_reader){
++        *params->latency = stream->period + (REFERENCE_TIME)LOOP_READER_DELAY * 10000000 / LOOP_RATE;
++        params->result = S_OK;
++        return STATUS_SUCCESS;
++    }
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+@@ -1619,7 +2220,8 @@
+     struct get_capture_buffer_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     UINT32 chunk_bytes, chunk_frames;
+-    LARGE_INTEGER stamp, freq;
++    UINT64 qpc, pending;
++    INT64 age;
+     SIZE_T size;
+ 
+     os_unfair_lock_lock(&stream->lock);
+@@ -1660,8 +2262,18 @@
+     if(params->devpos)
+         *params->devpos = stream->written_frames;
+     if(params->qpcpos){ /* fixme: qpc of recording time */
+-        NtQueryPerformanceCounter(&stamp, &freq);
+-        *params->qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
++        qpc = qpc_now_100ns();
++        if(stream->loop_reader && stream->loop_rd){
++            /* the bus is indexed by the host clock, so the packet's first frame has an exact time:
++             * the reader's position less what waits in cap_buffer and in the local buffer */
++            pending = stream->cap_held_frames +
++                      muldiv(stream->held_frames, LOOP_RATE, stream->fmt->nSamplesPerSec);
++            if(pending < stream->loop_rd){
++                age = loop_now_ns() - loop_frames_to_ns(stream->loop_rd - pending);
++                if(age > 0 && age < 5000000000ll) qpc -= age / 100;
++            }
++        }
++        *params->qpcpos = qpc;
+     }
+     params->result = S_OK;
+ 
+@@ -1722,7 +2334,6 @@
+ {
+     struct get_position_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+-    LARGE_INTEGER stamp, freq;
+ 
+     if (params->device) {
+         FIXME("Device position reporting not implemented\n");
+@@ -1737,10 +2348,8 @@
+     if(stream->share == AUDCLNT_SHAREMODE_SHARED)
+         *params->pos *= stream->fmt->nBlockAlign;
+ 
+-    if(params->qpctime){
+-        NtQueryPerformanceCounter(&stamp, &freq);
+-        *params->qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+-    }
++    if(params->qpctime)
++        *params->qpctime = qpc_now_100ns();
+ 
+     os_unfair_lock_unlock(&stream->lock);
+ 
+@@ -1796,6 +2405,8 @@
+         kAudioObjectPropertyScopeGlobal,
+         kAudioObjectPropertyElementMain
+     };
++
++    if(stream->loop_reader) return STATUS_SUCCESS;
+ 
+     sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
+     if (sc == noErr)
+@@ -1824,7 +2435,7 @@
+     HRESULT hr = S_OK;
+ 
+     os_unfair_lock_lock(&stream->lock);
+-    if(!stream->unit)
++    if(!stream->unit && !stream->loop_reader)
+         hr = AUDCLNT_E_DEVICE_INVALIDATED;
+     else if(!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
+         hr = AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
+@@ -1855,7 +2466,7 @@
+     unix_get_capture_buffer,
+     unix_release_capture_buffer,
+     unix_is_format_supported,
+-    unix_not_implemented,
++    unix_get_loopback_capture_device,
+     unix_get_mix_format,
+     unix_get_device_period,
+     unix_get_buffer_size,
+@@ -2044,7 +2655,31 @@
+         .fmt_out = ULongToPtr(params32->fmt_out)
+     };
+     unix_is_format_supported(&params);
++    params32->result = params.result;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_wow64_get_loopback_capture_device(void *args)
++{
++    struct
++    {
++        PTR32 name;
++        PTR32 device;
++        PTR32 ret_device;
++        UINT32 ret_device_len;
++        HRESULT result;
++    } *params32 = args;
++    struct get_loopback_capture_device_params params =
++    {
++        .name = ULongToPtr(params32->name),
++        .device = ULongToPtr(params32->device),
++        .ret_device = ULongToPtr(params32->ret_device),
++        .ret_device_len = params32->ret_device_len,
++    };
++
++    unix_get_loopback_capture_device(&params);
+     params32->result = params.result;
++    params32->ret_device_len = params.ret_device_len;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2312,7 +2947,7 @@
+     unix_wow64_get_capture_buffer,
+     unix_release_capture_buffer,
+     unix_wow64_is_format_supported,
+-    unix_not_implemented,
++    unix_wow64_get_loopback_capture_device,
+     unix_wow64_get_mix_format,
+     unix_wow64_get_device_period,
+     unix_wow64_get_buffer_size,
