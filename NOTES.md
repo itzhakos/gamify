@@ -2,6 +2,132 @@
 
 ## Current state (2026-10-19)
 What is live, in one place; everything below it is the chronological log (dead ends included).
+- **Steam Link / Remote Play: six runtime patches written and tested, copied into the user's
+  installed 0.16 by hand, not released**
+  (2026-12-02, main session, Mac Studio, user's bottle `Steam` on the installed 0.16; everything in
+  docs/steam-link.md). (1) `gdi32-d3dkmt-scheduling-priority.patch`: the Steam Client Service
+  imports `gdi32!D3DKMTSetProcessSchedulingPriorityClass`, Wine had no export (a raising stub), the
+  service died whenever Steam tried a hardware video encoder and the encoder thread waited forever
+  = the Steam Link spinner, for every stream and for Game Recording; now `Created encoder X264` 20 ms
+  after `Trying to create an encoder ... [hardware_enabled=true]`. (2)
+  `ntdll-d3dmetal-yuv-guard.patch`: D3DMetal turns an NV12 texture request into an invalid Metal
+  pixel format and Metal aborts (God of War froze with a white window when the overlay's D3D12
+  capture started); the D3D12Device vtable's CreateCommittedResource/CreatePlacedResource slots now
+  refuse planar YUV with E_INVALIDARG and Steam converts on the CPU (`src/yuvguard` = the same as
+  an injectable library, `nv12test.exe`). (3) `winecoreaudio-loopback.patch`: WASAPI loopback
+  through a shared-memory bus between the prefix's processes (no macOS permission), so Steam's
+  "Recording system audio" works; `src/looptest`. Verified with Steam's Game Recording as a
+  stand-in for a client (same capture, encoder and audio path): 3440x1440 H.264 + AAC, 59.9 fps at
+  the menu, 57.3 fps in gameplay (also with the display asleep), 60.1 fps in gameplay when scaled
+  to the phone's 1320 lines, game audio in the file. From the
+  phone, before the patches: picture and controller, 35 fps with 2 encoder threads (bottle `cpus =
+  3`), no sound. **Where the builds are**: the shared source tree holds the three patches
+  (`scripts/apply-patches.sh` reports them applied); built files in build/x86_64-full/wine,
+  installed into `runtimes/winecx-full-loopback` (clone of the dev runtime) and `build/steam-root`
+  (clone of the 0.16 app runtime + winecoreaudio.so, ntdll.so, gdi32.dll x2; `cross` root for the
+  night tests); `runtimes/winecx-full` not rebuilt. **In the user's bottle**: `streaming_v2`
+  `EnableHardwareEncoding "0"`, `SoftwareEncodingThreadCount "8"` (the temporary GoWR.exe
+  `DYLD_INSERT_LIBRARIES` for `src/yuvguard` is removed again). **In the installed app** (2026-12-02
+  08:38, on the user's yes): `build/steam-link/install-into-gamify.sh` copied the four files (five with winemac.so since 22:42) into
+  `~/Applications/Gamify.app` (originals in `~/Library/Application Support/Gamify/runtime-backup-0.16`,
+  `restore` puts them back) and re-signs the bundle like the updater (`codesign --verify --deep
+  --strict` ok); `runtime-version` still says `winecx-full-d26fb92b3244`, so an app-only update
+  keeps the files and a full one replaces them. Checked on the app's root: nv12test refuses NV12
+  with nothing injected, looptest (64-bit recorder, 32-bit player) 0 glitches, Steam logs on with the
+  app's ntdll.so and winecoreaudio.so mapped. **Evening of 2026-12-02, the user's phone still had
+  no sound and a bad picture; two more causes, both fixed in `winecoreaudio-loopback.patch`** (the
+  app's winecoreaudio.so replaced at 21:09 and 21:25, measured through iPhone Mirroring driving
+  Steam Link): (4) capture packets were stamped with `stamp * 10000000 / freq`, which leaves INT64
+  after 25.6 h of uptime and is negative for every other 25.6 h (the Mac was at 93 h; the night
+  tests ran in a positive stretch): Steam read the stamp as unsigned and dropped every sample
+  (`mixed=0, drop_after=2880000`); now `qpc_now_100ns()` and, for loopback, the exact time of the
+  packet's first frame (`mixed=2880000`, no drops, no gap lines). (5) macOS Game Mode gives every
+  app but the frontmost game the background role (`launchservicesd.gameconsole`), Steam included:
+  its encoder took 30-50 ms a frame (user's session: AvgEncodeMS 31.7, 40.7 fps); a silent output
+  unit beside the loopback stream makes CoreAudio hold its AudioHAL assertion for the process,
+  which keeps the non-focal role: AvgEncodeMS 4.96, 60.02 fps, 0 slow seconds with the game
+  frontmost and Game Mode on, menu and gameplay. A mirrored phone cannot show the picture quality
+  (its Wi-Fi stalls every half second while mirrored and Steam pins the bitrate at 2.5 Mbit/s).
+  Not done: sound and picture judged with the phone in the hand, the bitrate there, a
+  release (`runtimes/winecx-full` rebuild + full DMG), `SoftwareEncodingThreadCount` and host mute
+  in Gamify, hardware encoding (4K at 60 fps). Second mirrored run at 22:24 on the final build:
+  4.18 ms encode, 60.08 fps, Steam never demoted, audio complete. **(6) The black desktop on the
+  phone before a game runs, fixed the same night in `winemac-screen-read.patch`** (the app's
+  winemac.so replaced at 22:42): Steam's desktop capture is a BitBlt from the screen DC, which has
+  no window surface, and the Mac driver had no `pGetImage`. Now every window surface keeps its
+  pixels in a POSIX shared memory object (`/wss-<prefix>-<hwnd>-<pid>`, position and layering in a
+  header) and a screen read composes the visible top-level windows from them: no Screen Recording
+  permission, nothing outside the bottle. `src/deskshot` (capture, `bench` 0.8 ms at 1512x949,
+  `selftest` 7 of 7), Steam's library seen on the mirrored phone, and `src/wclick` (SendInput on
+  Play) starts the game with the client connected. Not settled: taps from the phone came out as a
+  press at one fixed point while the user sat at the Mac in a remote session (docs/steam-link.md
+  "The screen read"). The side session started for this was stopped before it changed anything.
+  **(7) 1024x768 after a Screen Sharing session, `win32u-display-source-link.patch`** (23:02, the
+  user's first session with the phone in the hand: picture and sound good, bitrate target median
+  133 Mbit/s, audio complete, but the game 4:3 at 1024x768): the remote session swapped the Mac's
+  display for a virtual one (ID 0x12) and back, and win32u's `reg_create_key` opened an existing
+  source index link with `REG_OPTION_OPEN_LINK` but without `OBJ_OPENLINK`, so it got the link's
+  target and never re-pointed the link: index 0 stayed on the vanished display and every program
+  saw the fallback monitor (`WinDisc`, 1024x768, no modes). Fixed in win32u/font.c;
+  `src/dispmodes` (`break` reproduces it, `refresh` recovers only with the patch, `repair` deletes
+  the links in a running bottle). The user's running bottle was repaired in place (3440x1440, 234
+  modes), and at 23:22, on the user's yes, the patched win32u.so went into the app with the same
+  script (five runtime files now: winecoreaudio.so, ntdll.so, winemac.so, win32u.so, gdi32.dll x2);
+  Steam restarted on it sees 3440x1440 and forced enumerations over the existing links stay right.
+  Not repeated: a real Screen Sharing session coming and going. Not measured yet: a phone session
+  with the game back at 3440x1440, and the stream above 1080 lines (the client's preset).
+  **(8) No sound on the iPad, 23:24: the AirPods** had connected to the Mac (default output) before
+  Steam started, then moved to the iPad; Steam kept them as its default endpoint and every stream
+  failed with `couldn't get mix format: 0x80004005` (and, with no loopback stream, lost the Game
+  Mode keep-alive: encode 35-70 ms). `winecoreaudio-loopback.patch` now answers an endpoint whose
+  device is gone with the bus's format and runs the keep-alive on the default output unit;
+  `looptest rec <s> <wav> polled <name>` reproduces and checks it on the not-present endpoint.
+  In the app since 23:34 (Steam restarted, game closed); the user's next iPad stream had sound
+  (audio complete every minute, bitrate target median 117 Mbit/s). **(9) A 16:9 picture from the
+  21:9 monitor, `win32u-emulated-mode.patch`, set up in the user's bottle, no client session on it
+  yet** (2026-12-02 23:36 to 2026-12-03 00:00; macOS offers the LG no 16:9 mode above 1080p).
+  Wine's own mode emulation (`HKCU\Software\Wine\X11 Driver` `EmulateModeset=Y`) plus our
+  `EmulatedMode=2560x1440` (the size the primary display starts in; a `CDS_UPDATEREGISTRY` mode did
+  not survive a wineserver restart) make the bottle a 2560x1440 monitor while the Mac stays at
+  3440x1440; the work area is mapped too (Steam maximized was 3440 wide on the 2560 screen), and
+  `winemac-screen-read.patch` now reads in the bottle's coordinates (`deskshot selftest` 0 failures
+  natively and emulated; `d3d11test fullscreen` 66 fps, stretched over the real screen). Both
+  values are in the user's `Steam` bottle since 23:57 (delete them and restart Steam to go back);
+  there the monitor is `0,0 2560x1440`, Steam's window `0,30 2560x1410`, a screen read 97.2% not
+  black. Unchecked: a client on it, the game in Borderless (the user had set it to Windowed
+  1920x1080, which is a 16:9 1080p stream by itself: Steam captures the game's back buffer), the
+  stretched picture and the mouse on the Mac itself. **(10) Big Picture and a dead controller**
+  (the user's 23:41 to 23:45 iPad sessions): the game had been started 44 s before the iPad
+  connected, so Steam Input had no controller at its start (`No cached sticky mapping`); rule:
+  connect, then start the game from the client. Steam goes to Big Picture on every connect with no
+  game in front; Steam now runs as `cross steam Steam -nobigpicture` (pid from 2026-12-03 00:00;
+  the log says `forcing desktopui via -nobigpicture`; whether a connecting client still gets Big
+  Picture is not seen yet, and the Gamify window does not pass the flag). **Installed without a
+  separate yes** after the two the user gave: winecoreaudio.so 23:34, winemac.so ~23:54, win32u.so
+  23:57 and 23:59 (same script and backup, signature verified); told to the user. Six patch files
+  now, `scripts/apply-patches.sh` reports all applied. **(11) Both are bottle
+  settings now, in the installed app on the user's "everything worked, you can install everything
+  we did"** (2026-12-03 15:30 to 2026-12-04 15:35). `screen` (`"2560x1440"`, absent = the Mac's):
+  `WINEEMULATEDMODE=<W>x<H>`, a third part of `win32u-emulated-mode.patch` (the variable is both
+  registry options at once and is there for the first process of a wineserver's life, so nothing
+  has to be written to the registry in time); `Runtime.hasEmulatedMode` tells a runtime with it by
+  the variable's name in win32u.so. `bigPicture` (default on): off adds `-nobigpicture` in
+  `Runtime.steam(in:)`. CLI `cross bottle set <b> screen <W>x<H>|off`, `bigpicture on|off`, both in
+  `bottle show`; app: a Screen picker (the 16:9 sizes that fit the main screen) and a "Steam Big
+  Picture" switch in the Performance box, with hover help. Checked on a scratch bottle (2560x1440,
+  1920x1080, off; selftest 0 failures) and on the user's `Steam` bottle, whose two registry values
+  were deleted and replaced by `screen = 2560x1440`, `bigPicture = off`: Steam started from the
+  Gamify window runs with `-nobigpicture`, monitor `0,0 2560x1440`, window `0,30 2560x1410`.
+  Installed with `build/steam-link/install-into-gamify.sh` (now also CrossApp; backup of the 0.16
+  one next to the runtime files, `restore` puts everything back); the app is still version 0.16
+  (18), `runtime-version` unchanged. **The user's 53 minute iPad session at 2560x1378 (2026-12-03
+  00:18): sound complete, controller fine, but the stream's target sat at 29.95 fps 52% of the
+  time** (382 switches, encode 16.7 ms median at ~191 Mbit/s; 4 to 5 ms at 2580x1080 and 2.5
+  Mbit/s): libx264 under Rosetta does not hold 60 fps at 1440p with that bitrate. Untried: the
+  client's bandwidth limit, `screen 1920x1080`; hardware encoding is not built. Steam was down from
+  the install (2026-12-03 15:42) until 2026-12-04 15:32 (this session waited for a permission
+  prompt in between). Committed on main on the user's yes, 2026-12-04 (patches and tools, the
+  settings, docs; not pushed). Not done: `runtimes/winecx-full` rebuild, a release.
 - **God of War Ragnarök plays; released in 0.16** (2026-11-29, main, full DMG, runtime
   `winecx-full-d26fb92b3244`; docs/updates.md 0.16, docs/app.md "God of War Ragnarök played").
   The user played ~34 min from Steam on the Studio: 59.9 fps over 30 min at 3440x1440 (vsync 60),
@@ -552,6 +678,19 @@ What is live, in one place; everything below it is the chronological log (dead e
   build), `downloads/crossover/crossover-25.1.0.zip` (the unpacked CrossOver.app stays),
   `downloads/{gog,epic,battlenet}` (re-downloaded on demand), and from git `src/nettest` (WinHTTP
   DNS/TLS check, referenced nowhere) + `docs/screenshots/{app-icon-512,packaged-first-run}.png`.
+- Retired on 2026-12-02 at the user's request (19 GB freed on disk, project 57 -> 36 GB): the x87 work
+  trees from 0.13 (`build/x87root` = the test root with bottles `x87test`/`x87plain` and the Ori
+  screenshots, results already in docs/app.md; `build/x86_64-x87`, `build/x86_64-full-x87`,
+  `upstream/crossover-sources-25.1.0-x87`, whose patch is in the shared tree as
+  `loader-rosetta-x87.patch`), the runtime snapshots `runtimes/winecx-full-0.15`, `-0.13`, `-0.12` and
+  `runtimes/winecx-0.12`, `dist/stage` (package-app.sh rebuilds it), `dist/release-0.14` + `0.15` (on
+  GitHub Releases with all four files), and the merged worktrees `elegant-hofstadter-ffd27a`,
+  `reverent-chatelet-ce4078`, `x87sidecar-ori-fadff4` with their four `claude/*` branches. Kept: all of
+  the Steam Link work (`build/x86_64-full`, `build/steam-root`, `build/steam-link`,
+  `runtimes/winecx-full-loopback`, the untracked `src/` tools and patches), the `magical-hawking-bb4be0`
+  worktree (its session is still open), `runtimes/winecx` (the CLI default), `runtimes/d3dmetal` (3.0,
+  packaged), `dist/release-0.16`, `app/.build` + `cli/.build` (scripts call `cli/.build/release/cross`),
+  `bottles/steamtest`, the rest of `upstream/` and `downloads/crossover`.
 
 ## Goal
 A CrossOver-like app for running Windows games on macOS (Apple Silicon).
